@@ -1,1 +1,8 @@
 *.log
+.env
+*.db
+*.db-shm
+*.db-wal
+artifacts/
+core/artifacts/
+static/

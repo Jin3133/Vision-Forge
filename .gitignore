@@ -1,16 +1,45 @@
 # ==============================================
 # Vision-Forge 项目专属忽略
 # ==============================================
+# 本地系统与编辑器
+.DS_Store
+.idea/
+.vscode/
+
 # 前端项目
 frontend/node_modules/
 frontend/dist/
 frontend/.vite/
+frontend/node-*-linux-*.tar.*
+frontend/vite
+frontend/vision-forge@*
+frontend/sudo apt update
 
 # 项目虚拟环境
 vfenv/
+.runtime/
 
-# 后端向量数据库（本地数据，不上传）
+# 后端运行数据、实验产物和生成文件（本地数据，不上传）
+backend/*.db
+backend/*.db-shm
+backend/*.db-wal
+backend/core/*.db
+backend/core/*.db-shm
+backend/core/*.db-wal
+backend/artifacts/
+backend/core/artifacts/
 backend/assets/vector_database/
+backend/static/
+
+# 模型、训练结果和本地缓存
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.safetensors
+mlruns/
+wandb/
+runs/
 
 
 
