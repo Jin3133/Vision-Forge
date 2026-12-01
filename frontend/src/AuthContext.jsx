@@ -4,7 +4,7 @@ import { createContext, useContext, useState, useEffect, useCallback, useRef } f
  * Auth 模块 —— 登录、Token、记住登录、过期跳转
  *
  * 设计原则：
- *  - 当前后端没有真实鉴权，全部走 Mock（不调用任何 fetch /api/auth*）
+ *  - 优先调用后端真实 JWT 认证；只有显式开启时才允许 Mock 降级
  *  - Token 格式：mock_xxxxxxxxx，附带 expiresAt（默认 2 小时）
  *  - Token 持久化：
  *      * rememberMe=true → localStorage（关闭浏览器仍保留）
@@ -29,9 +29,10 @@ const LS_REMEMBER_KEY = 'vf_remember_username'
 
 /* Mock Token 有效期：默认 2 小时 */
 const TOKEN_TTL_MS = 2 * 60 * 60 * 1000
+const ALLOW_MOCK_AUTH = import.meta.env.VITE_ALLOW_MOCK_AUTH === 'true'
 
 /* 演示账号预设学习数据 */
-const DEMO_LEARN_STATE = {
+export const DEMO_LEARN_STATE = {
   "onboarded": true, "goal": "SAM微调", "customGoal": "", "topic": "SAM微调", "stage": "项目实战复盘",
   "currentStageIdx": 3, "knowledgeLevel": "中级", "learningPace": 8.5,
   "stagesVersion": 2,
@@ -139,8 +140,28 @@ function decodeMockToken(token) {
 }
 
 /**
- * 登录接口 — 优先调用真实后端 API，失败时自动降级为 Mock
+ * 只解析 Token 的公开过期时间用于前端会话恢复；真正的签名与权限仍由后端校验。
+ * 兼容本地 mock token（毫秒时间戳）和后端 JWT（秒时间戳）。
  */
+function decodeAuthToken(token) {
+  const mockPayload = decodeMockToken(token)
+  if (mockPayload) return mockPayload
+  try {
+    const parts = token.split('.')
+    if (parts.length !== 3) return null
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/')
+    const padded = base64.padEnd(Math.ceil(base64.length / 4) * 4, '=')
+    const payload = JSON.parse(decodeURIComponent(escape(atob(padded))))
+    return {
+      ...payload,
+      exp: typeof payload.exp === 'number' ? payload.exp * 1000 : 0,
+    }
+  } catch (_) {
+    return null
+  }
+}
+
+/** 登录接口：只接受后端签发的真实账号令牌。 */
 async function mockLoginApi({ username, password }) {
   if (!username || !password) {
     return { code: 400, message: '请输入用户名和密码', data: null }
@@ -178,37 +199,10 @@ async function mockLoginApi({ username, password }) {
         },
       }
     }
-    // 非 200 响应 → 降级到 Mock 模式（后端无此用户或未启动）
-    console.warn('[Auth] 后端登录失败，降级到 Mock 模式:', res.status)
-  } catch (_) {
-    // 后端不可用 → 降级为 Mock 模式
-  }
-
-  // Mock 降级：任何非空用户名 + 密码≥6 即成功
-  await sleep(500)
-  if (username === 'wrongdemo') {
-    return { code: 401, message: '用户名或密码错误', data: null }
-  }
-  const mockRole = username === 'admin' ? 'admin' : 'student'
-  const token = generateMockToken(username, mockRole)
-  const expiresAt = Date.now() + TOKEN_TTL_MS
-  return {
-    code: 200,
-    message: '登录成功（Mock 模式）',
-    data: {
-      token,
-      user: {
-        username,
-        name: username === 'demo_user' ? '体验学员' : username,
-        role: username === 'admin' ? 'admin' : 'student',
-        studentId: '2022105430066',
-        college: '计算机与软件学院',
-        major: '软件工程',
-        avatar: username === 'demo_user' ? '🧑‍🎓' : '👤',
-        role: 'student',
-      },
-      expiresAt,
-    },
+    const error = await res.json().catch(() => ({}))
+    return { code: res.status, message: error.detail || '用户名或密码错误', data: null }
+  } catch (error) {
+    return { code: 503, message: '认证服务暂不可用，请稍后重试', data: null }
   }
 }
 
@@ -220,13 +214,7 @@ async function mockLoginApi({ username, password }) {
  * ⚠️ 当前为 Mock：用户名非空 + 验证码 6 位 + 新密码≥6 位即成功
  */
 async function mockResetPasswordApi({ username, code, newPassword }) {
-  await sleep(700)
-  if (!username) return { code: 400, message: '请输入用户名', data: null }
-  if (!code || code.length !== 6) return { code: 400, message: '请输入 6 位验证码', data: null }
-  if (!newPassword || newPassword.length < 6) {
-    return { code: 400, message: '新密码至少 6 位', data: null }
-  }
-  return { code: 200, message: '密码重置成功', data: null }
+  return { code: 501, message: '自助找回密码暂未开放，请联系测试管理员', data: null }
 }
 
 /**
@@ -237,13 +225,7 @@ async function mockResetPasswordApi({ username, code, newPassword }) {
  * ⚠️ 当前为 Mock：固定返回验证码 888888，前端展示「已发送」
  */
 async function mockSendCodeApi({ username, email }) {
-  await sleep(500)
-  if (!username) return { code: 400, message: '请先输入用户名', data: null }
-  return {
-    code: 200,
-    message: '验证码已发送（Mock：演示用固定码 888888）',
-    data: { sentTo: email || `${username}@example.com`, code: '888888' },
-  }
+  return { code: 501, message: '自助找回密码暂未开放，请联系测试管理员', data: null }
 }
 
 /* ───────────────── Auth Context ───────────────── */
@@ -265,7 +247,7 @@ export function AuthProvider({ children }) {
       const sessionToken = sessionStorage.getItem(SS_TOKEN_KEY)
       const finalToken = remembered ? persistedToken : sessionToken
       if (finalToken) {
-        const payload = decodeMockToken(finalToken)
+        const payload = decodeAuthToken(finalToken)
         if (payload && payload.exp > Date.now()) {
           setToken(finalToken)
           setTokenExpiresAt(payload.exp)
@@ -359,12 +341,10 @@ export function AuthProvider({ children }) {
       } else {
         localStorage.removeItem(LS_REMEMBER_KEY)
       }
-      /* 保留兼容：旧代码用 localStorage.isLoggedIn 判断登录态 */
-      try { localStorage.setItem('isLoggedIn', 'true') } catch (_) {}
       /* 演示账号：预置学习数据；其它账号：强制重置为空白 */
       if (username === 'demo_user') {
         try { localStorage.setItem('vf_learn_state_v2', JSON.stringify(DEMO_LEARN_STATE)) } catch (_) {}
-        try { window.__vf_resetLearnState?.() } catch (_) {}
+        try { window.__vf_restoreLearnState?.(DEMO_LEARN_STATE) } catch (_) {}
       } else {
         try { localStorage.removeItem('vf_learn_state_v2') } catch (_) {}
         try { localStorage.removeItem('vf_welcome_seen') } catch (_) {}
@@ -398,7 +378,6 @@ export function AuthProvider({ children }) {
   /* 登出 */
   const logout = useCallback(() => {
     clearAuth({ silent: true })
-    try { localStorage.removeItem('isLoggedIn') } catch (_) {}
   }, [clearAuth])
 
   /* 标记当前用户为老用户（Welcome 完成时调用） */

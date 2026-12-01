@@ -76,7 +76,7 @@ export function CanvasTopBar({
         <span className="canvas-topbar-save" title={lastSavedAt || ''}>
           <span className="canvas-topbar-dot" style={{ background: s.dot }} />
           <span className="canvas-topbar-save-text" style={{ color: s.color }}>
-            {autosaveStatus === 'saving' ? s.text : `自动保存 · ${fmtRel(lastSavedAt)}`}
+            {['saving', 'error'].includes(autosaveStatus) ? s.text : `自动保存 · ${fmtRel(lastSavedAt)}`}
           </span>
         </span>
       </div>

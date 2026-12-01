@@ -1,10 +1,7 @@
 // src/api/notifications.js
 //
 // 通知中心 API 层
-//   - 当前使用 Mock 数据（__USE_MOCK__ = true），保证前端可独立运行
-//   - 真实接口路径已在每个函数注释中预留，后续只需：
-//        1) 把 __USE_MOCK__ 设为 false
-//        2) 后端实现对应路径并按约定返回数据
+//   - 使用当前登录账号的真实后端数据
 //
 // 与后端约定的接口（占位，后续联调时复用）：
 //   GET    /api/notifications?category=xxx        → 拉取通知列表
@@ -12,10 +9,7 @@
 //   POST   /api/notifications/read-all           → 全部已读
 //   DELETE /api/notifications/:id                → 删除单条
 //
-// ⚠️ 后端端口提示：以上所有 /api/notifications* 路径
-//    dev → Vite 代理转发到 http://127.0.0.1:17077（见 vite.config.js）
-//    prod → 需反向代理指向 FastAPI 17077 端口
-//    切换到真接口时：把 __USE_MOCK__ 置为 false，并确认后端 main.py 监听 17077
+// dev 由 Vite 代理到后端，生产环境由同源反向代理提供。
 //
 // 返回数据约定：
 //   {
@@ -33,7 +27,12 @@
 //     ]
 //   }
 
-const __USE_MOCK__ = true
+const __USE_MOCK__ = false
+
+function authHeaders(extra = {}) {
+  const token = localStorage.getItem('vf_auth_token') || sessionStorage.getItem('vf_auth_token') || ''
+  return { ...extra, ...(token ? { Authorization: `Bearer ${token}` } : {}) }
+}
 
 /** 模拟网络延迟 */
 const delay = (ms) => new Promise((r) => setTimeout(r, ms))
@@ -178,14 +177,10 @@ export async function fetchNotifications(category) {
     const sorted = [...list].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
     return mockResponse(sorted)
   }
-  /* 真接口：
-     // ⬇️ GET /api/notifications → FastAPI 17077（Vite /api 代理）
-     const qs = category ? `?category=${encodeURIComponent(category)}` : ''
-     const res = await fetch(`/api/notifications${qs}`)
-     if (!res.ok) return mockReject(`HTTP ${res.status}`)
-     return res.json()
-  */
-  return mockReject('Real API not implemented yet')
+  const qs = category ? `?category=${encodeURIComponent(category)}` : ''
+  const res = await fetch(`/api/notifications${qs}`, { headers: authHeaders() })
+  if (!res.ok) return mockReject(`HTTP ${res.status}`)
+  return res.json()
 }
 
 /**
@@ -199,13 +194,9 @@ export async function markNotificationRead(id) {
     if (target) target.read = true
     return mockResponse({ id, read: true })
   }
-  /* 真接口：
-     // ⬇️ POST /api/notifications/:id/read → FastAPI 17077
-     const res = await fetch(`/api/notifications/${id}/read`, { method: 'POST' })
-     if (!res.ok) return mockReject(`HTTP ${res.status}`)
-     return res.json()
-  */
-  return mockReject('Real API not implemented yet')
+  const res = await fetch(`/api/notifications/${id}/read`, { method: 'POST', headers: authHeaders() })
+  if (!res.ok) return mockReject(`HTTP ${res.status}`)
+  return res.json()
 }
 
 /**
@@ -220,17 +211,11 @@ export async function markAllNotificationsRead(category) {
     )
     return mockResponse({ ok: true })
   }
-  /* 真接口：
-     // ⬇️ POST /api/notifications/read-all → FastAPI 17077
-     const res = await fetch('/api/notifications/read-all', {
-       method: 'POST',
-       headers: { 'Content-Type': 'application/json' },
-       body: JSON.stringify({ category }),
-     })
-     if (!res.ok) return mockReject(`HTTP ${res.status}`)
-     return res.json()
-  */
-  return mockReject('Real API not implemented yet')
+  const res = await fetch('/api/notifications/read-all', {
+    method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ category: category || null }),
+  })
+  if (!res.ok) return mockReject(`HTTP ${res.status}`)
+  return res.json()
 }
 
 /**
@@ -244,13 +229,9 @@ export async function deleteNotification(id) {
     __MOCK_STATE__ = __MOCK_STATE__.filter((n) => n.id !== id)
     return mockResponse({ id, removed: before !== __MOCK_STATE__.length })
   }
-  /* 真接口：
-     // ⬇️ DELETE /api/notifications/:id → FastAPI 17077
-     const res = await fetch(`/api/notifications/${id}`, { method: 'DELETE' })
-     if (!res.ok) return mockReject(`HTTP ${res.status}`)
-     return res.json()
-  */
-  return mockReject('Real API not implemented yet')
+  const res = await fetch(`/api/notifications/${id}`, { method: 'DELETE', headers: authHeaders() })
+  if (!res.ok) return mockReject(`HTTP ${res.status}`)
+  return res.json()
 }
 
 /* ───────── 工具函数 ───────── */

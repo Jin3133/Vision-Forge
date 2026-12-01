@@ -41,18 +41,9 @@ export default function Profile() {
     setSearchParams(next, { replace: true })
   }
 
-  /* ══════════════ 从 LearnContext 派生数据 + 演示兜底 ══════════════ */
+  /* ══════════════ 从账号学习状态派生真实数据 ══════════════ */
   const portrait = learn.learnerPortrait || { dimensions: {}, overallScore: 0 }
-  const hasRealPortrait = Object.keys(portrait.dimensions || {}).length > 0
-  // 6 维数据：真实数据为空时用演示数据
-  const dims = hasRealPortrait ? (portrait.dimensions || {}) : {
-    '知识掌握': { value: 62, trend: [42, 46, 50, 54, 56, 59, 62] },
-    '代码能力': { value: 58, trend: [30, 34, 40, 45, 50, 54, 58] },
-    '认知风格': { value: 70, trend: [50, 53, 57, 60, 63, 66, 70] },
-    '学习节奏': { value: 65, trend: [48, 50, 53, 56, 59, 62, 65] },
-    '兴趣程度': { value: 80, trend: [58, 62, 66, 70, 73, 77, 80] },
-    '易错点': { value: 48, trend: [28, 32, 36, 38, 41, 44, 48] },
-  }
+  const dims = portrait.dimensions || {}
   const completedStages = (learn.mainStages || []).filter(s => s.done).length
   const totalStages = Math.max(1, (learn.mainStages || []).length)
   const knowledgeEntries = Object.entries(learn.knowledgeMap || {})
@@ -64,15 +55,14 @@ export default function Profile() {
     { key: 'stage', label: '学习进度', value: `${completedStages}/${totalStages}`, unit: '阶段', icon: '🎯', color: '#3b82f6', bg: '#eff6ff' },
     { key: 'knowledge', label: '知识点掌握', value: masteredCount, unit: `/${totalKnowledge}`, icon: '🧠', color: '#10b981', bg: '#ecfdf5' },
     { key: 'score', label: '综合评分', value: portrait.overallScore || Math.round(Object.values(dims).reduce((s, d) => s + (d.value || 0), 0) / Math.max(1, Object.keys(dims).length)), unit: '分', icon: '📊', color: '#8b5cf6', bg: '#faf5ff' },
-    { key: 'pace', label: '学习节奏', value: learn.learningPace || 4.5, unit: 'h/周', icon: '⏱️', color: '#f59e0b', bg: '#fffbeb' },
+    { key: 'pace', label: '学习节奏', value: learn.learningPace || 0, unit: 'h/周', icon: '⏱️', color: '#f59e0b', bg: '#fffbeb' },
   ], [completedStages, totalStages, masteredCount, totalKnowledge, portrait.overallScore, dims, learn.learningPace])
 
-  // 学习趋势：30 天数据（真实 + 填充）
+  // 学习趋势：只展示 Evaluator 已产生的真实历史证据。
   const trendData = useMemo(() => {
     const firstDim = Object.values(dims)[0]
     const trend = firstDim?.trend || []
-    const base = trend.length >= 7 ? trend : [42, 46, 50, 52, 55, 58, 60, 63, 65, 67, 69, 70, 72, 73, 75, 76, 74, 77, 78, 76, 79, 80, 78, 81, 82, 80, 83, 84, 82, 85]
-    return base.slice(-30).map((v, i) => ({ day: `D${i + 1}`, 评分: v }))
+    return trend.slice(-30).map((v, i) => ({ day: `D${i + 1}`, 评分: v }))
   }, [dims])
 
   // 签到日历：当月每天签到状态（localStorage 持久化）

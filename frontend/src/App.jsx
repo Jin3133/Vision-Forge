@@ -62,6 +62,7 @@ function getBreadcrumb(pathname, tab) {
 }
 
 function Layout({ children }) {
+  const learn = useLearn()
   const location = useLocation()
   const path = location.pathname
   const [searchParams] = useSearchParams()
@@ -71,7 +72,8 @@ function Layout({ children }) {
   const [showLogoutConfirm, setShowLogoutConfirm] = useState(false)
   const [showUserMenu, setShowUserMenu] = useState(false)
   const navigate = useNavigate()
-  const { user } = useContext(UserContext)
+  const { user: authUser } = useAuth()
+  const user = authUser || {}
   const { logout } = useAuth()
 
   const toggleMenu = (name) => {
@@ -173,9 +175,9 @@ function Layout({ children }) {
   }
 
   return (
-    <div style={{ display: 'flex', height: '100vh', background: '#f5f7fa' }}>
+    <div className="vf-app-shell" style={{ display: 'flex', height: '100vh', background: '#f5f7fa' }}>
       {/* 左侧导航栏 */}
-      <div style={{
+      <div className="vf-app-sidebar" style={{
         width: collapsed ? 64 : 220, background: '#ffffff', borderRight: '1px solid #e8ecf1',
         display: 'flex', flexDirection: 'column', transition: 'width 0.3s ease',
         overflowY: 'auto', overflowX: 'hidden', zIndex: 100,
@@ -374,9 +376,9 @@ function Layout({ children }) {
       </div>
 
       {/* 右侧主内容区 */}
-      <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden', minWidth: 0 }}>
+      <div className="vf-app-main" style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden', minWidth: 0 }}>
         {/* 顶部栏 */}
-        <div style={{
+        <div className="vf-app-topbar" style={{
           height: 56, background: '#fff', borderBottom: '1px solid #e8ecf1',
           display: 'flex', justifyContent: 'space-between', alignItems: 'center',
           padding: '0 24px', flexShrink: 0
@@ -395,9 +397,9 @@ function Layout({ children }) {
             )}
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-            {/* 4-Agent架构标识 — 体现多智能体协同 */}
+            {/* 面向学生展示服务状态，不暴露内部编排实现。 */}
             <div
-              title="架构引导 · 算法教研 · 资源生成 · 学情评估 — 4智能体通过中央状态机（Task_State.json）协同"
+              title="AI 导师与学习记录服务已连接"
               style={{
                 display: 'inline-flex', alignItems: 'center', gap: 6,
                 padding: '4px 10px', fontSize: 11, fontWeight: 600,
@@ -410,7 +412,7 @@ function Layout({ children }) {
                 display: 'inline-block', width: 6, height: 6, borderRadius: '50%',
                 background: '#10b981', animation: 'pulse 1.5s infinite',
               }} />
-              <span>🤖 4-Agent · 中央状态机驱动</span>
+              <span>AI 导师在线</span>
             </div>
             <span style={{ fontSize: 12, color: '#64748b' }}>
               📅 {new Date().toLocaleDateString('zh-CN', { month: 'long', day: 'numeric', weekday: 'long' })}
@@ -421,7 +423,8 @@ function Layout({ children }) {
         </div>
 
         {/* 内容区 */}
-        <div style={{ flex: 1, overflow: 'auto', padding: 20, background: '#f5f7fa' }}>
+        <div className="vf-app-content" style={{ flex: 1, overflow: 'auto', padding: 20, background: '#f5f7fa' }}>
+          {learn.saveError && <div role="alert" style={{ padding: 12, background: '#fff7ed' }}>{learn.saveError} <button onClick={learn.retrySave}>重试保存</button></div>}
           {children}
         </div>
       </div>
@@ -448,7 +451,6 @@ function Layout({ children }) {
               }}>取消</button>
               <button onClick={() => {
                 logout()
-                localStorage.removeItem('isLoggedIn')
                 setShowLogoutConfirm(false)
                 window.location.hash = '#/login'
                 window.location.reload()
@@ -464,6 +466,13 @@ function Layout({ children }) {
 
       {/* 全局动画 */}
       <style>{`
+        @media (max-width: 720px) {
+          .vf-app-sidebar { display: none !important; }
+          .vf-app-topbar { height: 48px !important; padding: 0 12px !important; }
+          .vf-app-topbar > div:last-child > div,
+          .vf-app-topbar > div:last-child > span { display: none !important; }
+          .vf-app-content { padding: 10px !important; }
+        }
         @keyframes pulse {
           0%, 60%, 100% { opacity: 0.3; }
           30% { opacity: 1; }
@@ -473,17 +482,23 @@ function Layout({ children }) {
   )
 }
 
+function LearningLoadStatus({ learn }) {
+  return <div role={learn.loadError ? 'alert' : 'status'} style={{ padding: 40, textAlign: 'center' }}>
+    <p>{learn.loadError || '正在恢复学习记录…'}</p>
+    {learn.loadError && <button onClick={learn.retryLoad}>重新加载学习记录</button>}
+  </div>
+}
+
 function PrivateRoute({ children }) {
+  const learn = useLearn()
   const { isAuthenticated, initialized } = useAuth()
-  /* 兼容旧的 localStorage.isLoggedIn 标记，避免已登录用户被新逻辑误踢 */
-  const legacyFlag = localStorage.getItem('isLoggedIn') === 'true'
   if (!initialized) return null
-  if (!isAuthenticated && !legacyFlag) return <Navigate to="/login" replace />
+  if (!isAuthenticated) return <Navigate to="/login" replace />
 
   /* 引导合并到 Welcome 页：未完成引导的用户直接跳 /welcome，
      让 Welcome 一次性展示「4智能体介绍 + 学习流程 + 选目标」，
      完成后用户再回首页。避免首页被 Onboarding 盖住、又被 Welcome 二次拦截的混乱。 */
-  const learn = useLearn()
+  if (!learn.initialized) return <LearningLoadStatus learn={learn} />
   if (!learn.onboarded) {
     /* 兜底：登录态没有 onboarded=true → 强制走 Welcome（含选目标交互） */
     return <Navigate to="/welcome" replace />
@@ -511,15 +526,14 @@ function AdminRoute({ children }) {
 
 /* Welcome 路由：仅首次登录时强制展示，已看过的用户直接放行到首页 */
 function WelcomeRoute() {
+  const learn = useLearn()
   const { isAuthenticated, initialized } = useAuth()
   if (!initialized) return null
   if (!isAuthenticated) {
     return <Navigate to="/login" replace />
   }
-  const seen = (() => {
-    try { return localStorage.getItem('vf_welcome_seen') === '1' } catch (_) { return false }
-  })()
-  if (seen) return <Navigate to="/" replace />
+  if (!learn.initialized) return <LearningLoadStatus learn={learn} />
+  if (learn.onboarded) return <Navigate to="/" replace />
   return <Welcome />
 }
 

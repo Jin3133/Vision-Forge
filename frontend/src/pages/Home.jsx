@@ -1,25 +1,40 @@
+import LearningJourney from '../components/learning/LearningJourney.jsx'
+import { accountStorageKey } from '../accountStorage.js'
 import React, { useState, useRef, useEffect, useMemo } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { RadarChart, PolarGrid, PolarAngleAxis, PolarRadiusAxis, Radar, ResponsiveContainer, RadialBarChart, RadialBar, AreaChart, Area } from 'recharts'
 import { useLearn } from '../LearnContext.jsx'
+import { useAuth } from '../AuthContext.jsx'
+import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
+import { streamResourcesFromLearning } from '../api.js'
+import { findLatestConceptExplanation, findOriginalScenario } from '../utils/chatMessageContext.js'
 
 export default function Home() {
+  const { user, token } = useAuth()
+  return <AccountHome key={`${user?.username}:${token}`} />
+}
+
+function AccountHome() {
   const learn = useLearn()
+  const { user, token, initialized: authInitialized } = useAuth()
   const navigate = useNavigate()
+  const [searchParams] = useSearchParams()
+  const [journey, setJourney] = useState(null)
 
   /* ═══════════════ state ═══════════════ */
   const [messages, setMessagesRaw] = useState(() => {
     // 从 localStorage 恢复消息历史（按 session 隔离，切页面不丢失）
-    const sid = localStorage.getItem('vf_session_id')
+    const sid = searchParams.get('learn') || localStorage.getItem(accountStorageKey('vf_session_id', user?.username))
     if (sid) {
-      const saved = localStorage.getItem(`vf_messages_${sid}`)
+      const saved = localStorage.getItem(accountStorageKey(`vf_messages_${sid}`, user?.username))
       if (saved) {
         try { return JSON.parse(saved) } catch (_) {}
       }
     }
     return [{
       role: 'assistant',
-      text: `你好！我是你的 AI 导师。\n\n我看到你的学习目标是：**${learn.goal === '自定义目标' ? learn.customGoal || '自定义目标' : learn.goal}**\n当前主线任务阶段：${learn.currentStageIdx + 1} / ${learn.mainStages.length} — **${learn.stage}**\n\n我会调度 4 个智能体（架构引导 · 算法教研 · 资源生成 · 学情评估）围绕这条主线为你服务。请问你接下来想做什么？`,
+      text: '你好！你可以直接描述一个想让计算机看懂的现实场景。你不需要先知道分类、检测或分割，我会先理解你的目标，再结合你的情况一步一步讲清楚。',
       agent: 'system',
       time: formatTime(new Date()),
     }]
@@ -29,11 +44,30 @@ export default function Home() {
   const setMessages = (valOrFn) => {
     setMessagesRaw(prev => {
       const next = typeof valOrFn === 'function' ? valOrFn(prev) : valOrFn
-      try { localStorage.setItem(`vf_messages_${sessionId}`, JSON.stringify(next)) } catch (_) {}
+      const sid = sessionIdRef.current
+      try {
+        localStorage.setItem(accountStorageKey(`vf_messages_${sid}`, user?.username), JSON.stringify(next))
+        const list = getConversations()
+        const existing = list.find(c => c.sessionId === sid)
+        const title = existing?.title || (next.some(m => m.text?.includes('叶片照片中找出病斑'))
+          ? '叶片病斑：认识视觉任务'
+          : next.find(m => m.role === 'user')?.text.slice(0, 20) || '新对话')
+        saveConversations([
+          { sessionId: sid, title, createdAt: existing?.createdAt || new Date().toISOString(), messageCount: next.length },
+          ...list.filter(c => c.sessionId !== sid),
+        ])
+      } catch (_) {}
       return next
     })
   }
-  const [input, setInput] = useState('')
+  const sessionIdRef = useRef(null)
+  const [input, setInput] = useState(() => {
+    try {
+      const pending = localStorage.getItem('vf_pending_scenario') || ''
+      if (pending) localStorage.removeItem('vf_pending_scenario')
+      return pending
+    } catch (_) { return '' }
+  })
   const [attachments, setAttachments] = useState([]) // { name, type, size, dataUrl }
   const [isTyping, setIsTyping] = useState(false)
   const [streamText, setStreamText] = useState('')
@@ -43,23 +77,113 @@ export default function Home() {
   const [showQuickStart, setShowQuickStart] = useState(false)
   // 会话 ID 管理（支持开启新对话）
   const [sessionId, setSessionIdRaw] = useState(() => {
-    const saved = localStorage.getItem('vf_session_id')
-    if (saved) return saved
+    const saved = searchParams.get('learn') || localStorage.getItem(accountStorageKey('vf_session_id', user?.username))
+    if (saved) { localStorage.setItem(accountStorageKey('vf_session_id', user?.username), saved); return saved }
     return newSessionId()
   })
+  if (!sessionIdRef.current) sessionIdRef.current = sessionId
+  const [scenarioLearning, setScenarioLearning] = useState(null)
+  const [scenarioLoading, setScenarioLoading] = useState(true)
+  const [scenarioError, setScenarioError] = useState('')
+  const [scenarioResources, setScenarioResources] = useState([])
+  const [learningContext, setLearningContext] = useState(null)
+  const [conversationList, setConversationList] = useState(() => getConversations())
+
+  const authHeaders = token ? { Authorization: `Bearer ${token}` } : {}
+
+  // 服务端是登录账号的对话真源；本地记录仅用于旧数据兼容和离线缓存。
+  useEffect(() => {
+    if (!authInitialized || !token) return
+    let cancelled = false
+    Promise.all([
+      fetch('/api/conversations', { headers: authHeaders }),
+      fetch(`/api/conversations/${encodeURIComponent(sessionId)}`, { headers: authHeaders }),
+    ]).then(async ([listResponse, currentResponse]) => {
+      if (listResponse.ok) {
+        const data = await listResponse.json()
+        const list = (data.conversations || []).map(item => ({
+          sessionId: item.session_id,
+          title: item.title,
+          messageCount: item.message_count,
+        }))
+        if (!cancelled) {
+          setConversationList(list)
+          saveConversations(list)
+        }
+      }
+      if ([401, 403, 404].includes(currentResponse.status) && !cancelled) {
+        localStorage.removeItem(accountStorageKey(`vf_messages_${sessionId}`, user?.username))
+        setMessagesRaw([])
+        setLearningContext(null)
+      }
+      if (currentResponse.ok) {
+        const data = await currentResponse.json()
+        if (!cancelled && data.messages?.length) {
+          const restored = data.messages.map(message => ({
+            ...message,
+            time: message.time || '',
+          }))
+          setMessagesRaw(restored)
+          setConversationTitle(data.title || '历史对话')
+          setLearningContext(data.learning_context || null)
+          if (data.learner_profile) learn.replaceLearnerPortrait?.(data.learner_profile)
+          try { localStorage.setItem(accountStorageKey(`vf_messages_${sessionId}`, user?.username), JSON.stringify(restored)) } catch (_) {}
+        }
+      }
+    }).catch(() => {})
+    return () => { cancelled = true }
+  }, [authInitialized, token, sessionId])
+  useEffect(() => {
+    let cancelled = false
+    setScenarioLoading(true)
+    fetch(`/api/learning-sessions/${encodeURIComponent(sessionId)}`, { headers: authHeaders })
+      .then(async response => {
+        if (!response.ok) throw new Error(`HTTP ${response.status}`)
+        return response.json()
+      })
+      .then(data => {
+        if (!cancelled) {
+          setScenarioLearning(data.learning || null)
+          if (data.learning_context) setLearningContext(data.learning_context)
+          setScenarioError('')
+        }
+      })
+      .catch(() => { if (!cancelled) setScenarioError('学习进度暂时无法加载，请检查后端服务。') })
+      .finally(() => { if (!cancelled) setScenarioLoading(false) })
+    return () => { cancelled = true }
+  }, [sessionId, token])
+  useEffect(() => {
+    if (!scenarioLearning?.scenario_id) {
+      setScenarioResources([])
+      return
+    }
+    let cancelled = false
+    fetch(`/api/learning-sessions/${encodeURIComponent(sessionId)}/resources`, { headers: authHeaders })
+      .then(async response => {
+        if (!response.ok) throw new Error(`HTTP ${response.status}`)
+        return response.json()
+      })
+      .then(data => { if (!cancelled) setScenarioResources(data.resources || []) })
+      .catch(() => { if (!cancelled) setScenarioError('教学资源暂时无法加载，请稍后重试。') })
+    return () => { cancelled = true }
+  }, [sessionId, scenarioLearning?.scenario_id, token])
   function newSessionId() {
     const id = 'session_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8)
-    localStorage.setItem('vf_session_id', id)
+    localStorage.setItem(accountStorageKey('vf_session_id', user?.username), id)
     return id
   }
 
   // 对话索引管理
   function getConversations() {
-    try { return JSON.parse(localStorage.getItem('vf_conversations') || '[]') } catch (_) { return [] }
+    try { return JSON.parse(localStorage.getItem(accountStorageKey('vf_conversations', user?.username)) || '[]') } catch (_) { return [] }
   }
   function saveConversations(list) {
-    try { localStorage.setItem('vf_conversations', JSON.stringify(list)) } catch (_) {}
+    try { localStorage.setItem(accountStorageKey('vf_conversations', user?.username), JSON.stringify(list)) } catch (_) {}
   }
+
+  useEffect(() => {
+    setConversationList(getConversations())
+  }, [messages, sessionId])
 
   // 当前会话标题（取第一条用户消息的前 20 字）
   const [conversationTitle, setConversationTitle] = useState(() => {
@@ -233,30 +357,16 @@ export default function Home() {
     return () => clearInterval(interval)
   }
 
-  /* 渲染消息文本（支持代码块） */
-  const renderMessageText = (text) => {
-    const parts = text.split(/(```[\s\S]*?```)/g)
-    return parts.map((part, idx) => {
-      if (part.startsWith('```') && part.endsWith('```')) {
-        const code = part.slice(3, -3).replace(/^(\w+)\n/, '')
-        return (
-          <pre key={idx} style={{
-            background: '#1e293b', color: '#e2e8f0', padding: 12,
-            borderRadius: 8, fontSize: 12, lineHeight: 1.6,
-            overflowX: 'auto', margin: '8px 0', fontFamily: 'monospace',
-          }}>
-            <code>{code}</code>
-          </pre>
-        )
-      }
-      return <span key={idx} style={{ whiteSpace: 'pre-wrap' }}>{part}</span>
-    })
-  }
+  /* AI 输出按 GitHub 风格 Markdown 排版；用户消息保留原始换行。 */
+  const renderMessageText = (text, role = 'assistant') => role === 'user'
+    ? <span style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{text}</span>
+    : <div className="chat-markdown"><ReactMarkdown remarkPlugins={[remarkGfm]}>{text || ''}</ReactMarkdown></div>
 
   /* ═══════════════ 发送消息 ═══════════════ */
-  const sendMessage = async (overrideText) => {
+  const sendMessage = async (overrideText, targetSessionId) => {
     const text = overrideText !== undefined ? overrideText : input
-    if (!text.trim()) return
+    if (!text.trim() || isTyping) return
+    const activeSessionId = targetSessionId || sessionId
 
     /* 画像评估流程 */
     if (portraitStep > 0) {
@@ -285,35 +395,37 @@ export default function Home() {
       } else {
         setPortraitStep(0)
         setPortraitAnswers([])
-        // 更新 LearnContext 中的 6 维学习画像
+        // 交给服务端 Evaluator：综合问卷、公开对话、情景作答和画布证据。
         try {
-          const portraitData = learn.computePortraitFromAnswers?.(newAnswers)
-          if (portraitData) {
-            setMessages(prev => [...prev, {
-              role: 'assistant', text: `✅ 学习画像已更新！综合评分：${portraitData.overallScore} 分。前往「学习中心 → 学情分析」查看你的 6 维能力雷达图。`, agent: 'evaluator',
-              time: formatTime(new Date()),
-            }])
-            setStreamText('')
-            setIsTyping(false)
-            setInput('')
-            return
-          }
-        } catch (e) { console.warn('画像更新失败:', e) }
-        const report = generatePortraitReport(newAnswers)
-        setIsTyping(true)
-        setStreamText('')
-        typeMessage(report, (chunk) => {
-          if (chunk === null) {
-            setMessages(prev => [...prev, {
-              role: 'assistant', text: report, agent: 'evaluator',
-              time: formatTime(new Date()),
-            }])
-            setStreamText('')
-            setIsTyping(false)
-          } else {
-            setStreamText(chunk)
-          }
-        })
+          setIsTyping(true)
+          setStreamText('Evaluator 正在结合问卷与学习证据更新画像…')
+          const response = await fetch(`/api/learner-profile/${encodeURIComponent(activeSessionId)}/evaluate`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...authHeaders },
+            body: JSON.stringify({ answers: newAnswers }),
+          })
+          const data = await response.json().catch(() => ({}))
+          if (!response.ok) throw new Error(data.detail || `HTTP ${response.status}`)
+          const portraitData = data.profile
+          learn.replaceLearnerPortrait?.(portraitData)
+          const report = `✅ Evaluator 已更新学习画像：综合估计 ${portraitData.overallScore} 分。\n\n${portraitData.aiReview?.highlight || ''}\n\n下一步：${portraitData.aiReview?.next || '继续当前学习任务。'}\n\n这是一份带置信度的动态画像，会随新的作答和实践证据继续修正。`
+          setMessages(prev => [...prev, {
+            role: 'assistant', text: report, agent: 'evaluator',
+            time: formatTime(new Date()),
+          }])
+          setStreamText('')
+          setIsTyping(false)
+          setInput('')
+          return
+        } catch (e) {
+          console.warn('画像更新失败:', e)
+          setMessages(prev => [...prev, {
+            role: 'assistant', text: `画像更新失败：${e.message || 'Evaluator 暂时不可用，请稍后重试。'}`, agent: 'evaluator',
+            time: formatTime(new Date()),
+          }])
+          setStreamText('')
+          setIsTyping(false)
+        }
       }
       return
     }
@@ -327,10 +439,42 @@ export default function Home() {
     // 发送对话请求（流式接收 SSE，逐段展示打字效果）
     ;(async () => {
       try {
+        const asksForComparison = /(对比图|对照图|直观对比|对比材料|对照卡)/.test(text)
+        if (asksForComparison) {
+          const originalScenario = findOriginalScenario(messages)
+          const nearbyConcept = findLatestConceptExplanation(messages)
+          const comparisonTopic = /语义分割/.test(nearbyConcept)
+            ? `${originalScenario}；重点对比“目标检测”和“语义分割”的输出差异`
+            : (learningContext?.topic || originalScenario || '当前计算机视觉情景')
+          const generated = await streamResourcesFromLearning({
+            sessionId: activeSessionId,
+            materialTypes: ['对照卡'],
+            topic: comparisonTopic,
+            focus: `${text}\n必须沿用学生原始情景；如果主题指定“目标检测”和“语义分割”，就只比较这两者，不得换成图像分类。相关概念线索：${nearbyConcept.slice(0, 500)}`,
+          }, (event) => {
+            if (event.event === 'stage' || event.event === 'revision') {
+              setCurrentAgent(event.agent || null)
+              setStreamText(event.message || '正在生成直观对比材料…')
+            }
+          })
+          const material = generated?.materials?.[0]
+          const final = material?.content || '对比材料已经生成，你可以到资源中心继续查看。'
+          setMessages(prev => [...prev, {
+            role: 'assistant', text: final, agent: 'generator',
+            time: formatTime(new Date()), _materialId: material?.id,
+          }])
+          setAgentStage(0); setCurrentAgent(null); setStreamText(''); setIsTyping(false)
+          return
+        }
+
         const resp = await fetch('/api/chat', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ user_intent: text, session_id: sessionId }),
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify({
+            user_intent: text,
+            session_id: activeSessionId,
+            conversation_title: conversationTitle,
+          }),
         })
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
 
@@ -351,8 +495,9 @@ export default function Home() {
             const lines = evt.split('\n')
             for (const line of lines) {
               if (!line.startsWith('data: ')) continue
-              try {
-                const e = JSON.parse(line.slice(6))
+              let e
+              try { e = JSON.parse(line.slice(6)) } catch { continue }
+              {
                 if (e.event === 'content') {
                   contentAcc += e.text
                   setStreamText(contentAcc)
@@ -361,25 +506,28 @@ export default function Home() {
                 } else if (e.event === 'done') {
                   const data = e.data || {}
                   const final = contentAcc || data.evaluation_results?.tutor_response || ''
+                  setLearningContext(data.learning_context || null)
                   setAgentStage(0); setCurrentAgent(null); setStreamText(''); setIsTyping(false)
                   setMessages(prev => [...prev, {
                     role: 'assistant', text: final, agent: 'system', time: formatTime(new Date()),
-                    ...(navEvent?.target === 'canvas' ? { _canvasGuide: true, _sessionId: data.session_id || sessionId } : {}),
+                    ...(navEvent?.target === 'canvas' ? { _canvasGuide: true, _sessionId: data.session_id || activeSessionId } : {}),
                   }])
                   return
                 } else if (e.event === 'error') {
                   throw new Error(e.message || '智能体执行失败')
                 }
-              } catch (_) {}
+              }
             }
           }
         }
+        throw new Error('回复连接已中断，请重新发送问题。已保存的练习进度不受影响。')
       } catch (err) {
         setAgentStage(0); setCurrentAgent(null); setStreamText(''); setIsTyping(false)
         setMessages(prev => [...prev, {
           role: 'assistant',
-          text: `❌ 请求失败: ${err.message}\n\n请检查后端是否正常运行。`,
-          agent: 'system', time: formatTime(new Date()),
+          text: `❌ 这次没有生成可用结果：${err.message}\n\n你可以调整要求后重试；这条错误不会进入后续教学内容。`,
+          agent: 'system', kind: 'error', status: 'failed', errorMessage: err.message,
+          time: formatTime(new Date()),
         }])
       }
     })()
@@ -391,16 +539,34 @@ export default function Home() {
   }
 
   /* 加载历史对话 */
-  const loadHistory = (conv) => {
+  const loadHistory = async (conv) => {
+    if (isTyping || scenarioLoading) return
     try {
-      const saved = localStorage.getItem(`vf_messages_${conv.sessionId}`)
-      if (saved) {
-        const msgs = JSON.parse(saved)
-        setMessagesRaw(msgs)
-        localStorage.setItem('vf_session_id', conv.sessionId)
-        setSessionIdRaw(conv.sessionId)
-        setConversationTitle(conv.title || '历史对话')
+      let msgs = null
+      let restoredContext = null
+      if (token) {
+        const response = await fetch(`/api/conversations/${encodeURIComponent(conv.sessionId)}`, { headers: authHeaders })
+        if ([401, 403, 404].includes(response.status)) throw new Error('对话不存在或无访问权限')
+        if (response.ok) {
+          const data = await response.json()
+          msgs = data.messages
+          restoredContext = data.learning_context || null
+        }
       }
+      if (!msgs) {
+        const saved = localStorage.getItem(accountStorageKey(`vf_messages_${conv.sessionId}`, user?.username))
+        if (saved) msgs = JSON.parse(saved)
+      }
+      if (!msgs) throw new Error('conversation not found')
+      setMessagesRaw(msgs)
+      setLearningContext(restoredContext)
+      localStorage.setItem(accountStorageKey('vf_session_id', user?.username), conv.sessionId)
+      sessionIdRef.current = conv.sessionId
+      setSessionIdRaw(conv.sessionId)
+      navigate(`/?learn=${encodeURIComponent(conv.sessionId)}`, { replace: true })
+      setScenarioLearning(null)
+      setScenarioError('')
+      setConversationTitle(conv.title || '历史对话')
     } catch (_) {
       setMessagesRaw([
         { role: 'assistant', text: '无法加载该对话记录', time: formatTime(new Date()), agent: 'system' }
@@ -410,12 +576,93 @@ export default function Home() {
   }
 
   const startNewConversation = () => {
+    if (isTyping || scenarioLoading) return
     const sid = newSessionId()
+    sessionIdRef.current = sid
     setSessionIdRaw(sid)
     setMessagesRaw([])
     setConversationTitle('新对话')
+    navigate(`/?learn=${encodeURIComponent(sid)}`, { replace: true })
     setShowHistory(false)
     setInput('')
+    setScenarioLearning(null)
+    setScenarioError('')
+    setLearningContext(null)
+  }
+
+  const startLeafScenario = async () => {
+    if (scenarioLoading || isTyping) return
+    const previousSid = sessionId
+    const sid = newSessionId()
+    setScenarioLoading(true)
+    setScenarioError('')
+    try {
+      const response = await fetch(`/api/learning-sessions/${encodeURIComponent(sid)}/start`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({ scenario_id: 'leaf_lesion' }),
+      })
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      const data = await response.json()
+      sessionIdRef.current = sid
+      setSessionIdRaw(sid)
+      setMessagesRaw([])
+      setConversationTitle('叶片病斑：认识视觉任务')
+      setScenarioLearning(data.learning)
+      setLearningContext(data.learning_context || null)
+      sendMessage('我想从叶片照片中找出病斑的具体区域。请从最基础的概念开始带我理解，不要求我先训练模型。', sid)
+    } catch (_) {
+      localStorage.setItem(accountStorageKey('vf_session_id', user?.username), previousSid)
+      setScenarioError('学习情景启动失败，请确认后端服务可用。')
+    } finally { setScenarioLoading(false) }
+  }
+
+  const answerLeafCheck = async (choice) => {
+    if (scenarioLoading || isTyping) return
+    const labels = { classification: '分类', detection: '目标检测', segmentation: '分割' }
+    setScenarioLoading(true)
+    setScenarioError('')
+    try {
+      const response = await fetch(`/api/learning-sessions/${encodeURIComponent(sessionId)}/answer`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({ choice }),
+      })
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      const data = await response.json()
+      setScenarioLearning(data.learning)
+      setLearningContext(data.learning_context || null)
+      sendMessage(`我选择「${labels[choice]}」。请结合叶片病斑这个情景解释我的判断，再给我一个适合继续思考的小问题。`)
+    } catch (_) { setScenarioError('判断结果保存失败，请重试。') }
+    finally { setScenarioLoading(false) }
+  }
+
+  const openScenarioResource = async (resourceId) => {
+    if (scenarioLoading || isTyping) return
+    setScenarioLoading(true)
+    setScenarioError('')
+    try {
+      const response = await fetch(`/api/learning-sessions/${encodeURIComponent(sessionId)}/resources/${resourceId}/open`, { method: 'POST', headers: authHeaders })
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      const data = await response.json()
+      setScenarioLearning(data.learning)
+      setLearningContext(data.learning_context || null)
+    } catch (_) { setScenarioError('打开教学资源失败，请重试。') }
+    finally { setScenarioLoading(false) }
+  }
+
+  const answerFollowupPractice = async (choice) => {
+    if (scenarioLoading || isTyping) return
+    setScenarioLoading(true)
+    setScenarioError('')
+    try {
+      const response = await fetch(`/api/learning-sessions/${encodeURIComponent(sessionId)}/resources/followup_practice/answer`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', ...authHeaders }, body: JSON.stringify({ choice }),
+      })
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      const data = await response.json()
+      setScenarioLearning(data.learning)
+      setLearningContext(data.learning_context || null)
+    } catch (_) { setScenarioError('练习答案保存失败，请重试。') }
+    finally { setScenarioLoading(false) }
   }
 
   /* 开始画像评估 */
@@ -440,18 +687,18 @@ export default function Home() {
   }
 
   const quickQuestions = [
-    '帮我设计模型架构',
-    '讲解SAM算法原理',
-    '生成学习资料',
-    '评估学习效果',
+    '请先帮我理清这个场景需要计算机看懂什么，一次只问我一个问题。',
+    '我还不了解分类、检测和分割，请结合我的场景用大白话解释。',
+    '请为当前最难理解的地方生成一个直观的对比材料。',
+    '如果有必要，请告诉我可以通过什么小实验观察这个概念。',
   ]
 
-  /* 1+N 跨学科演示场景（农业遥感为旗舰标杆，N为可拓展领域） */
+  /* 开放情景示例：只提供灵感，不预先指定专业任务。 */
   const demoScenarios = [
-    { icon: '🌾', name: '农业遥感', tag: '旗舰标杆', color: '#10b981', bg: '#f0fdf4', prompt: '我想用SAM做农作物长势监测和田块分割，请引导我设计模型架构' },
-    { icon: '🩺', name: '医学影像', tag: '拓展', color: '#ef4444', bg: '#fef2f2', prompt: '帮我设计一个细胞分割的医学影像分析流程' },
-    { icon: '🛒', name: '电商视觉', tag: '拓展', color: '#f59e0b', bg: '#fffbeb', prompt: '我想做商品视觉特征检测，帮我设计模型' },
-    { icon: '🚗', name: '自动驾驶', tag: '拓展', color: '#3b82f6', bg: '#eff6ff', prompt: '帮我设计一个车道线和障碍物检测方案' },
+    { icon: '🍎', name: '水果是否腐坏', tag: '生活', color: '#ef4444', bg: '#fef2f2', prompt: '我想通过照片判断水果是不是坏了。' },
+    { icon: '🦺', name: '安全帽识别', tag: '安全', color: '#f59e0b', bg: '#fffbeb', prompt: '我想从施工现场的画面里找出没有戴安全帽的人。' },
+    { icon: '🌿', name: '叶片病斑', tag: '农业', color: '#10b981', bg: '#f0fdf4', prompt: '我想从叶片照片中找出病斑的具体区域。' },
+    { icon: '🚗', name: '停车场车辆', tag: '交通', color: '#3b82f6', bg: '#eff6ff', prompt: '我想统计停车场画面里有多少辆车，并知道它们的位置。' },
   ]
 
   /* 主线任务面板：单行紧凑进度条（信息密度+高度平衡） */
@@ -625,12 +872,14 @@ export default function Home() {
 
   /* ═══════════════ render ═══════════════ */
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 12, height: 'calc(100vh - 96px)' }}>
-      {/* ── 顶部：AI 导师主线任务（保留） ── */}
-      <MainStages />
+    <div className="vf-home" style={{ display: 'flex', flexDirection: 'column', gap: 12, height: 'calc(100vh - 96px)' }}>
+      <div style={{ padding: '9px 14px', borderRadius: 12, background: '#ecfdf5', border: '1px solid #a7f3d0', color: '#065f46', fontSize: 13 }}>
+        {scenarioLearning ? '🌿 正在学习：如何从叶片照片中找出病斑？' : `💬 ${learn.customGoal ? `当前情景：${learn.customGoal}` : '你想让计算机看懂什么？'}`}
+        <span style={{ color: '#475569', marginLeft: 8 }}>先理解问题，再决定是否需要动手实践。</span>
+      </div>
 
       {/* ── 中部：左对话区 + 右 Dashboard ── */}
-      <div style={{ display: 'flex', gap: 12, flex: 1, minHeight: 0 }}>
+      <div className="vf-home-columns" style={{ display: 'flex', gap: 12, flex: 1, minHeight: 0 }}>
         {/* ════ 左侧：对话大区（占主要空间） ════ */}
         <div style={{
           flex: 1, background: '#fff', borderRadius: 14, display: 'flex',
@@ -668,12 +917,17 @@ export default function Home() {
                   <div style={{ fontSize: 10, color: '#94a3b8', padding: '4px 6px', marginBottom: 4, display: 'flex', justifyContent: 'space-between' }}>
                     <span>📋 历史对话</span>
                     <span style={{ cursor: 'pointer', color: '#ef4444' }} onClick={() => {
-                      if (confirm('确定清空所有历史对话？')) { saveConversations([]); setShowHistory(false) }
+                      if (confirm('确定清空所有历史对话？')) {
+                        if (token) fetch('/api/conversations', { method: 'DELETE', headers: authHeaders }).catch(() => {})
+                        saveConversations([])
+                        setConversationList([])
+                        setShowHistory(false)
+                      }
                     }}>清空</span>
                   </div>
-                  {getConversations().length === 0 ? (
+                  {conversationList.length === 0 ? (
                     <div style={{ fontSize: 11, color: '#94a3b8', textAlign: 'center', padding: 12 }}>暂无历史对话</div>
-                  ) : getConversations().map(conv => (
+                  ) : conversationList.map(conv => (
                     <div key={conv.sessionId} onClick={() => loadHistory(conv)} style={{
                       padding: '8px 10px', borderRadius: 6,
                       background: conv.sessionId === sessionId ? '#eff6ff' : '#f8fafc',
@@ -698,6 +952,80 @@ export default function Home() {
 
           {/* 消息列表 */}
           <div style={{ flex: 1, overflowY: 'auto', padding: 16, minHeight: 0 }}>
+            {scenarioError && <div role="alert" style={{ color: '#b91c1c', background: '#fef2f2', borderRadius: 8, padding: 10, marginBottom: 12, fontSize: 12 }}>{scenarioError}</div>}
+            <LearningJourney key={sessionId} sessionId={sessionId}
+              suggestedGoal={learningContext?.mode === 'conversation' && learningContext?.topic !== '尚未提出具体问题' ? learningContext?.topic : ''}
+              onChange={setJourney} disabled={isTyping || scenarioLoading}
+              hideStarter
+              onAsk={text => { setInput(text); document.getElementById('home-chat-input')?.focus() }}
+              onNew={startNewConversation}
+              onResume={item => loadHistory({ sessionId: item.session_id, title: item.title })} />
+            {!journey && scenarioLearning && (
+              <div style={{ border: '1px solid #c7d2fe', background: '#f8faff', borderRadius: 12, padding: 14, marginBottom: 18 }}>
+                <div style={{ fontSize: 13, fontWeight: 700, color: '#334155' }}>想圈出病斑的每一块区域，你会先考虑哪类视觉任务？</div>
+                {!scenarioLearning.check_answer ? (
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
+                    {[['classification', '分类'], ['detection', '目标检测'], ['segmentation', '分割']].map(([value, label]) => (
+                      <button key={value} onClick={() => answerLeafCheck(value)} disabled={isTyping || scenarioLoading} style={{ padding: '7px 12px', borderRadius: 8, border: '1px solid #c7d2fe', background: '#fff', color: '#4338ca', cursor: 'pointer' }}>{label}</button>
+                    ))}
+                  </div>
+                ) : (
+                  <div style={{ marginTop: 9, fontSize: 12, lineHeight: 1.6, color: '#475569' }}>
+                    {scenarioLearning.check_answer === 'segmentation' ? '判断正确：分割给出病斑的像素级区域。' : '这次选择还不能标出病斑的精确边界；分割更适合圈出每一块区域。'}
+                    <br />分类回答“有没有病斑”，检测回答“大致在哪里”，分割回答“哪些像素属于病斑”。这是一次练习反馈，不代表已经掌握；你可以继续向 AI 提问。
+                  </div>
+                )}
+              </div>
+            )}
+            {!journey && scenarioLearning && scenarioResources.length > 0 && (
+              <div style={{ border: '1px solid #e2e8f0', background: '#fff', borderRadius: 12, padding: 14, marginBottom: 18 }}>
+                <div style={{ fontSize: 13, fontWeight: 700, color: '#334155' }}>📚 需要时再打开</div>
+                <div style={{ fontSize: 11, color: '#64748b', margin: '4px 0 10px' }}>以下是预先编写的教学内容，不是实时生成，也不是模型运行结果。</div>
+                {scenarioResources.map(resource => {
+                  const opened = scenarioLearning.opened_resource_ids?.includes(resource.id)
+                  const followupAnswer = scenarioLearning.evidence?.find(item => item.kind === 'followup_choice')
+                  return (
+                    <div key={resource.id} style={{ borderTop: '1px solid #e2e8f0', padding: '10px 0' }}>
+                      <button onClick={() => openScenarioResource(resource.id)} disabled={scenarioLoading || isTyping || opened} style={{ padding: '6px 10px', borderRadius: 8, border: '1px solid #cbd5e1', background: opened ? '#f8fafc' : '#fff', color: '#334155', cursor: opened ? 'default' : 'pointer', fontWeight: 600, fontSize: 12 }}>
+                        {opened ? '✓ 已打开' : '打开'} · {resource.type}：{resource.title}
+                      </button>
+                      {!opened && <div style={{ fontSize: 11, color: '#64748b', marginTop: 4 }}>{resource.description}</div>}
+                      {opened && resource.sections && (
+                        <div style={{ marginTop: 9, display: 'grid', gap: 7 }}>
+                          {resource.sections.map(section => (
+                            <div key={section.name} style={{ background: '#f8fafc', borderRadius: 8, padding: 9, fontSize: 11, lineHeight: 1.6 }}>
+                              <strong>{section.name}</strong> · {section.output}<br />例子：{section.example}<br /><span style={{ color: '#64748b' }}>注意：{section.limit}</span>
+                            </div>
+                          ))}
+                          <div style={{ fontSize: 10, color: '#64748b' }}>{resource.note}</div>
+                        </div>
+                      )}
+                      {opened && resource.question && (
+                        <div style={{ marginTop: 9, fontSize: 12, lineHeight: 1.6 }}>
+                          <div>{resource.description}</div>
+                          <strong>{resource.question}</strong>
+                          <div style={{ display: 'flex', gap: 7, marginTop: 8, flexWrap: 'wrap' }}>
+                            {resource.options.map(option => (
+                              <button key={option.id} onClick={() => answerFollowupPractice(option.id)} disabled={scenarioLoading || isTyping} aria-pressed={followupAnswer?.choice === option.id} style={{ padding: '6px 11px', borderRadius: 8, border: followupAnswer?.choice === option.id ? '1px solid #059669' : '1px solid #cbd5e1', background: followupAnswer?.choice === option.id ? '#ecfdf5' : '#fff', color: '#334155', cursor: 'pointer' }}>{option.label}</button>
+                            ))}
+                          </div>
+                          {followupAnswer && <div style={{ color: '#475569', marginTop: 8 }}>{followupAnswer.correct ? '这次选择符合“数量与大致位置”的需求。' : '这次选择还不贴合需求：目标检测会给出每处病斑的大致位置。'} {resource.note}</div>}
+                        </div>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+            {!journey && scenarioLearning?.summary && (
+              <div style={{ border: '1px solid #a7f3d0', background: '#f0fdf4', borderRadius: 12, padding: 14, marginBottom: 18, fontSize: 12, lineHeight: 1.7, color: '#334155' }}>
+                <div style={{ fontSize: 14, fontWeight: 700, color: '#065f46', marginBottom: 6 }}>📝 本阶段小结</div>
+                <div><strong>已观察到：</strong>{scenarioLearning.summary.observed}</div>
+                <div><strong>还不确定：</strong>{scenarioLearning.summary.uncertain}</div>
+                <div><strong>可选下一步：</strong>{scenarioLearning.summary.suggested}</div>
+                <button onClick={() => setInput(scenarioLearning.summary.suggested)} style={{ marginTop: 8, padding: '6px 10px', borderRadius: 8, border: '1px solid #6ee7b7', background: '#fff', color: '#047857', cursor: 'pointer' }}>把下一步填入对话</button>
+              </div>
+            )}
             {messages.map((m, i) => (
                   <div key={i} style={{
                     marginBottom: 16,
@@ -718,7 +1046,7 @@ export default function Home() {
                         color: m.role === 'user' ? '#fff' : '#1e293b',
                         fontSize: 13, lineHeight: 1.6,
                       }}>
-                        {renderMessageText(m.text)}
+                        {renderMessageText(m.text, m.role)}
                         {/* Canvas 引导按钮：苏格拉底对话完成后出现 */}
                         {m._canvasGuide && (
                           <div style={{ marginTop: 12, textAlign: 'center' }}>
@@ -793,50 +1121,18 @@ export default function Home() {
                       borderRadius: 12, cursor: 'pointer', fontWeight: 500,
                       display: 'inline-flex', alignItems: 'center', gap: 4,
                     }}
-                  >⚡ 快捷入口 <span style={{ fontSize: 9 }}>{showQuickStart ? '▲' : '▼'}</span></button>
+                  >✨ 情景灵感 <span style={{ fontSize: 9 }}>{showQuickStart ? '▲' : '▼'}</span></button>
                   <div style={{ position: 'relative' }}>
                     <button onClick={() => { setInput(quickQuestions[0]) }} style={{
                       padding: '4px 10px', fontSize: 11, background: '#f8fafc', color: '#475569',
                       border: '1px solid #e2e8f0', borderRadius: 12, cursor: 'pointer', fontWeight: 500,
-                    }}>🏗️ 设计架构</button>
-                    <span style={{
-                      position: 'absolute', top: -4, right: -4, fontSize: 8, padding: '1px 4px',
-                      background: '#f59e0b', color: '#fff', borderRadius: 6, fontWeight: 700,
-                      boxShadow: '0 1px 3px rgba(245,158,11,0.4)',
-                    }}>⚡直达</span>
+                    }}>🧭 帮我理清情景</button>
                   </div>
                   <div style={{ position: 'relative' }}>
                     <button onClick={() => { setInput(quickQuestions[1]) }} style={{
                       padding: '4px 10px', fontSize: 11, background: '#f8fafc', color: '#475569',
                       border: '1px solid #e2e8f0', borderRadius: 12, cursor: 'pointer', fontWeight: 500,
-                    }}>📖 讲解 SAM</button>
-                    <span style={{
-                      position: 'absolute', top: -4, right: -4, fontSize: 8, padding: '1px 4px',
-                      background: '#f59e0b', color: '#fff', borderRadius: 6, fontWeight: 700,
-                      boxShadow: '0 1px 3px rgba(245,158,11,0.4)',
-                    }}>⚡直达</span>
-                  </div>
-                  <div style={{ position: 'relative' }}>
-                    <button onClick={() => { window.location.hash = '#/canvas?tab=workshop' }} style={{
-                      padding: '4px 10px', fontSize: 11, background: '#eff6ff', color: '#3b82f6',
-                      border: '1px solid #bfdbfe', borderRadius: 12, cursor: 'pointer', fontWeight: 600,
-                    }}>🛠️ 打开工坊</button>
-                    <span style={{
-                      position: 'absolute', top: -4, right: -4, fontSize: 8, padding: '1px 4px',
-                      background: '#f59e0b', color: '#fff', borderRadius: 6, fontWeight: 700,
-                      boxShadow: '0 1px 3px rgba(245,158,11,0.4)',
-                    }}>⚡直达</span>
-                  </div>
-                  <div style={{ position: 'relative' }}>
-                    <button onClick={startPortraitEval} style={{
-                      padding: '4px 10px', fontSize: 11, background: '#faf5ff', color: '#8b5cf6',
-                      border: '1px solid #ddd6fe', borderRadius: 12, cursor: 'pointer', fontWeight: 600,
-                    }}>🎯 画像评估</button>
-                    <span style={{
-                      position: 'absolute', top: -4, right: -4, fontSize: 8, padding: '1px 4px',
-                      background: '#f59e0b', color: '#fff', borderRadius: 6, fontWeight: 700,
-                      boxShadow: '0 1px 3px rgba(245,158,11,0.4)',
-                    }}>⚡直达</span>
+                    }}>📖 用大白话解释</button>
                   </div>
                 </div>
 
@@ -846,7 +1142,7 @@ export default function Home() {
                     background: '#f8fafc', border: '1px dashed #e2e8f0',
                     animation: 'fadeIn 0.2s ease',
                   }}>
-                    <div style={{ fontSize: 10, color: '#64748b', marginBottom: 6, fontWeight: 500 }}>🌐 1+N 跨学科演示场景</div>
+                    <div style={{ fontSize: 10, color: '#64748b', marginBottom: 6, fontWeight: 500 }}>从一个现实想法开始</div>
                     <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
                       {demoScenarios.map((s) => (
                         <div key={s.name} style={{ position: 'relative', display: 'inline-block' }}>
@@ -863,11 +1159,6 @@ export default function Home() {
                               background: 'rgba(255,255,255,0.7)', color: s.color, fontWeight: 700,
                             }}>{s.tag}</span>
                           </button>
-                          <span style={{
-                            position: 'absolute', top: -5, right: -5, fontSize: 8, padding: '1px 4px',
-                            background: '#f59e0b', color: '#fff', borderRadius: 6, fontWeight: 700,
-                            boxShadow: '0 1px 3px rgba(245,158,11,0.4)',
-                          }}>⚡直达</span>
                         </div>
                       ))}
                     </div>
@@ -883,7 +1174,7 @@ export default function Home() {
                   </div>
                 )}
 
-                <div style={{ display: 'flex', gap: 10, marginTop: showQuickStart ? 0 : 8, alignItems: 'center' }}>
+                <div className="chat-composer" style={{ marginTop: showQuickStart ? 0 : 8 }}>
                   <div style={{
                     display: 'inline-flex', alignItems: 'center', gap: 4,
                     padding: '3px 8px', borderRadius: 8,
@@ -891,15 +1182,27 @@ export default function Home() {
                     color: '#4f46e5', fontSize: 10, fontWeight: 700, flexShrink: 0,
                     border: '1px solid #c7d2fe',
                   }}>🤖 智能对话</div>
-                  <input
+                  <textarea
+                    rows={1}
+                    id="home-chat-input" aria-label="向 AI 导师提问"
                     style={{
-                      flex: 1, padding: '10px 14px', borderRadius: 10,
-                      border: '1px solid #e2e8f0', fontSize: 13, outline: 'none',
+                      flex: 1, minHeight: 42, maxHeight: 140, resize: 'none', padding: '10px 4px',
+                      border: 0, background: 'transparent', fontSize: 13, lineHeight: 1.65, outline: 'none',
+                      fontFamily: 'inherit', overflowY: 'auto',
                     }}
                     value={input}
-                    onChange={e => setInput(e.target.value)}
-                    onKeyDown={e => e.key === 'Enter' && sendMessage()}
-                    placeholder={portraitStep > 0 ? '请回答上述问题...' : '向 AI 导师提问，或点击下方主线任务阶段继续...'}
+                    onChange={e => {
+                      setInput(e.target.value)
+                      e.target.style.height = '42px'
+                      e.target.style.height = `${Math.min(e.target.scrollHeight, 140)}px`
+                    }}
+                    onKeyDown={e => {
+                      if (e.key === 'Enter' && !e.shiftKey) {
+                        e.preventDefault()
+                        sendMessage()
+                      }
+                    }}
+                    placeholder={portraitStep > 0 ? '请回答上述问题...' : '描述一个你想让计算机看懂的现实场景；Shift + Enter 换行'}
                   />
                   {/* 添加附件按钮 */}
                   <label style={{
@@ -933,15 +1236,18 @@ export default function Home() {
                   </label>
                   <button
                     onClick={() => sendMessage()}
+                    disabled={!input.trim() || isTyping}
                     style={{
-                      padding: '0 24px', borderRadius: 10,
+                      height: 38, padding: '0 18px', borderRadius: 10,
                       background: 'linear-gradient(90deg, #6366f1, #8b5cf6)',
                       color: '#fff', border: 'none', fontWeight: 600,
-                      cursor: 'pointer', fontSize: 13,
+                      cursor: !input.trim() || isTyping ? 'not-allowed' : 'pointer', fontSize: 13,
+                      opacity: !input.trim() || isTyping ? 0.45 : 1,
                       boxShadow: '0 2px 8px rgba(99,102,241,0.3)',
                     }}
                   >发送</button>
                 </div>
+                <div style={{ margin: '5px 4px 0', fontSize: 10, color: '#94a3b8', textAlign: 'right' }}>Enter 发送 · Shift + Enter 换行 · 支持 Markdown</div>
 
                 {/* 附件预览区 */}
                 {attachments.length > 0 && (
@@ -968,224 +1274,44 @@ export default function Home() {
               </div>
         </div>
 
-        {/* ════ 右侧 Dashboard（极简紧凑） ════ */}
-        <div style={{
-          width: 260, flexShrink: 0, display: 'flex', flexDirection: 'column', gap: 8,
+        {/* ════ 右侧：只保留当前目标与一个明确的下一步 ════ */}
+        <div className="vf-home-aside" style={{
+          width: 250, flexShrink: 0, display: 'flex', flexDirection: 'column', gap: 12,
           height: '100%', overflowY: 'auto', overflowX: 'hidden',
         }}>
-          {/* ① 今日学习数据 · 一行 mini chips */}
           <div style={{
-            background: '#fff', borderRadius: 10, padding: '8px 10px',
-            border: '1px solid #f1f5f9', display: 'flex', alignItems: 'center', gap: 4,
+            background: '#fff', borderRadius: 14, padding: 17,
+            border: '1px solid #e2e8f0', boxShadow: '0 1px 3px rgba(15,23,42,.04)',
           }}>
-            {[
-              { icon: '⏱️', value: todayStats.studyMinutes, color: '#3b82f6', label: '分' },
-              { icon: '🔥', value: todayStats.studyDays,     color: '#10b981', label: '天' },
-              { icon: '✅', value: `${todayStats.completedTasks}/${todayStats.totalTasks}`, color: '#8b5cf6', label: '' },
-              { icon: '⭐', value: todayStats.points,         color: '#f59e0b', label: '分' },
-            ].map((s, i, arr) => (
-              <div key={i} style={{
-                flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 3,
-                padding: '2px 0',
-                borderRight: i < arr.length - 1 ? '1px solid #f1f5f9' : 'none',
-                minWidth: 0,
-              }}>
-                <span style={{ fontSize: 11 }}>{s.icon}</span>
-                <span style={{ fontSize: 12, fontWeight: 700, color: s.color }}>{s.value}</span>
-                {s.label && <span style={{ fontSize: 9, color: '#94a3b8' }}>{s.label}</span>}
-              </div>
-            ))}
-          </div>
-
-          {/* ⑤ 继续学习 · 一行紧凑 chip（点击跳转到模型工坊，源码伴读已迁移到工坊） */}
-          <div style={{
-            background: '#fafbff', borderRadius: 10, padding: '8px 10px',
-            border: '1px solid #e8ecf0', cursor: 'pointer',
-            transition: 'all 0.15s',
-          }}
-          onClick={() => { window.location.hash = '#/canvas?tab=workshop' }}
-          onMouseEnter={(e) => e.currentTarget.style.borderColor = '#3b82f6'}
-          onMouseLeave={(e) => e.currentTarget.style.borderColor = '#e8ecf0'}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 4 }}>
-              <span style={{ fontSize: 11 }}>▶</span>
-              <span style={{ fontSize: 10, color: '#64748b', fontWeight: 600 }}>继续学习</span>
-              <span style={{ fontSize: 9, color: '#94a3b8', marginLeft: 'auto' }}>{continueLearning.lastTime}</span>
+            <div style={{ fontSize: 11, fontWeight: 700, color: '#6366f1', letterSpacing: '.08em', marginBottom: 9 }}>当前学习</div>
+            <div style={{ fontSize: 15, fontWeight: 750, color: '#1e293b', lineHeight: 1.5 }}>
+              {journey ? journey.title : scenarioLearning ? '认识视觉任务' : learningContext?.topic && learningContext.topic !== '尚未提出具体问题' ? learningContext.topic : learn.customGoal || '等待你的情景'}
             </div>
-            <div style={{
-              fontSize: 11, fontWeight: 600, color: '#1e293b', lineHeight: 1.3,
-              overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
-              marginBottom: 5,
-            }}>{continueLearning.title}</div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              <div style={{
-                flex: 1, height: 3, background: '#e2e8f0', borderRadius: 2, overflow: 'hidden',
-              }}>
-                <div style={{
-                  height: '100%', width: `${continueLearning.progress}%`,
-                  background: 'linear-gradient(90deg, #3b82f6, #8b5cf6)', borderRadius: 2,
-                }} />
-              </div>
-              <span style={{ fontSize: 10, fontWeight: 700, color: '#3b82f6', flexShrink: 0 }}>{continueLearning.progress}%</span>
+            <div style={{ fontSize: 12, color: '#64748b', marginTop: 7, lineHeight: 1.65 }}>
+              {journey?.goal || scenarioLearning?.goal || learningContext?.current_question || learn.customGoal || '在左侧描述一个你想让计算机看懂的现实场景。'}
             </div>
           </div>
 
-          {/* ⑥ 今日任务 Checklist · 紧凑 */}
           <div style={{
-            background: '#fff', borderRadius: 10, padding: '8px 10px',
-            border: '1px solid #f1f5f9',
+            background: 'linear-gradient(145deg,#f8faff,#eef2ff)', borderRadius: 14, padding: 17,
+            border: '1px solid #c7d2fe',
           }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                <span style={{ fontSize: 11 }}>✅</span>
-                <span style={{ fontSize: 11, fontWeight: 700, color: '#1e293b' }}>今日任务</span>
-              </div>
-              <span style={{ fontSize: 9, color: '#94a3b8', fontWeight: 600 }}>
-                {tasks.filter(t => t.done).length}/{tasks.length}
-              </span>
-            </div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
-              {tasks.map(task => (
-                <div
-                  key={task.id}
-                  onClick={() => toggleTask(task.id)}
-                  style={{
-                    display: 'flex', alignItems: 'center', gap: 5,
-                    padding: '3px 2px', cursor: 'pointer', fontSize: 10,
-                    borderRadius: 4, transition: 'background 0.15s',
-                  }}
-                  onMouseEnter={(e) => e.currentTarget.style.background = '#f8fafc'}
-                  onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
-                >
-                  <div style={{
-                    width: 11, height: 11, borderRadius: 2,
-                    border: task.done ? '2px solid #10b981' : '1.5px solid #cbd5e1',
-                    background: task.done ? '#10b981' : '#fff',
-                    display: 'flex', alignItems: 'center', justifyContent: 'center',
-                    fontSize: 8, color: '#fff', flexShrink: 0,
-                  }}>{task.done && '✓'}</div>
-                  <span style={{
-                    flex: 1, textDecoration: task.done ? 'line-through' : 'none',
-                    color: task.done ? '#94a3b8' : '#1e293b',
-                    overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
-                  }}>{task.text}</span>
-                </div>
-              ))}
-            </div>
+            <div style={{ fontSize: 11, fontWeight: 700, color: '#6366f1', letterSpacing: '.08em', marginBottom: 9 }}>建议下一步</div>
+            <div style={{ fontSize: 12, color: '#334155', lineHeight: 1.7 }}>{journey ? (journey.paused ? '点击学习卡片中的“继续学习”，从上次停下的位置继续。' : journey.stage === 'completed' ? '本次练习已完成。回看小结，或选择一个新问题继续。' : '在左侧学习卡片完成当前步骤；有疑问可以随时向导师提问。') : scenarioLearning?.next_step || learningContext?.next_step || '先说清楚你想识别什么，以及希望系统给出怎样的结果。'}</div>
+            <button onClick={() => journey ? document.querySelector('[aria-label="分步学习"]')?.scrollIntoView({ behavior: 'smooth' }) : setInput(scenarioLearning?.next_step || learningContext?.next_step || '我想让计算机看懂一个现实场景，请先帮我理清需求，一次只问一个关键问题。')} style={{ width: '100%', marginTop: 13, padding: '9px 10px', borderRadius: 9, border: 0, background: '#4f46e5', color: '#fff', fontSize: 12, fontWeight: 700, cursor: 'pointer' }}>{journey ? '回到当前学习步骤' : '放入输入框'}</button>
           </div>
 
-          {/* ② 最近学习 · 极简列表 */}
-          <div style={{
-            background: '#fff', borderRadius: 10, padding: '8px 10px',
-            border: '1px solid #f1f5f9',
-          }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                <span style={{ fontSize: 11 }}>📖</span>
-                <span style={{ fontSize: 11, fontWeight: 700, color: '#1e293b' }}>最近学习</span>
-              </div>
-              <span style={{ fontSize: 9, color: '#cbd5e1' }}>→</span>
-            </div>
-            <div>
-              {recentLearnings.map((r, i) => (
-                <div key={r.id} style={{
-                  display: 'flex', alignItems: 'center', gap: 6,
-                  padding: '4px 0',
-                  borderBottom: i < recentLearnings.length - 1 ? '1px solid #f8fafc' : 'none',
-                  cursor: 'pointer',
-                }}
-                onMouseEnter={(e) => e.currentTarget.querySelector('span').style.color = '#3b82f6'}
-                onMouseLeave={(e) => e.currentTarget.querySelector('span').style.color = '#475569'}
-                >
-                  <span style={{ fontSize: 11, flexShrink: 0 }}>{r.icon}</span>
-                  <span style={{
-                    flex: 1, fontSize: 10, color: '#475569',
-                    overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
-                    transition: 'color 0.15s',
-                  }}>{r.title}</span>
-                  <span style={{ fontSize: 9, color: '#94a3b8', flexShrink: 0 }}>{r.meta.split('·')[1]?.trim() || r.meta}</span>
-                </div>
-              ))}
-            </div>
-          </div>
-
-          {/* ③ 最近实验 · 极简列表 */}
-          <div style={{
-            background: '#fff', borderRadius: 10, padding: '8px 10px',
-            border: '1px solid #f1f5f9',
-          }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                <span style={{ fontSize: 11 }}>🧪</span>
-                <span style={{ fontSize: 11, fontWeight: 700, color: '#1e293b' }}>最近实验</span>
-              </div>
-              <Link to="/canvas?tab=record" style={{ textDecoration: 'none', fontSize: 9, color: '#cbd5e1' }}>
-                →
-              </Link>
-            </div>
-            <div>
-              {recentExperiments.map((e, i) => (
-                <div key={e.id} style={{
-                  display: 'flex', alignItems: 'center', gap: 6,
-                  padding: '4px 0',
-                  borderBottom: i < recentExperiments.length - 1 ? '1px solid #f8fafc' : 'none',
-                  cursor: 'pointer',
-                }}>
-                  <span style={{ fontSize: 11, flexShrink: 0 }}>{e.icon}</span>
-                  <span style={{
-                    flex: 1, fontSize: 10, color: '#475569',
-                    overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
-                  }}>{e.name}</span>
-                  <span style={{
-                    fontSize: 9, padding: '0 5px', borderRadius: 3, fontWeight: 600,
-                    color: e.color, flexShrink: 0, fontFamily: 'monospace',
-                  }}>{e.accuracy}</span>
-                </div>
-              ))}
-            </div>
-          </div>
-
-          {/* ④ AI 推荐 · 一行三 chip */}
-          <div style={{
-            background: '#fff', borderRadius: 10, padding: '8px 10px',
-            border: '1px solid #f1f5f9',
-          }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                <span style={{ fontSize: 11 }}>✨</span>
-                <span style={{ fontSize: 11, fontWeight: 700, color: '#1e293b' }}>AI 推荐</span>
-              </div>
-              <span style={{ fontSize: 9, color: '#7c3aed', fontWeight: 600 }}>智能体</span>
-            </div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-              {[
-                { ...aiRecommendations.task,   onClick: () => { window.scrollTo({ top: 0, behavior: 'smooth' }) } },
-                { ...aiRecommendations.course, onClick: () => window.location.hash = '#/resources?tab=recommend' },
-                { ...aiRecommendations.resource, onClick: () => window.location.hash = '#/resources?tab=generate' },
-              ].map((r, i) => (
-                <div key={i} onClick={r.onClick} style={{
-                  display: 'flex', alignItems: 'center', gap: 6,
-                  padding: '5px 8px', borderRadius: 7,
-                  background: r.bg, cursor: 'pointer',
-                  transition: 'transform 0.15s',
-                }}
-                onMouseEnter={(e) => e.currentTarget.style.transform = 'translateX(2px)'}
-                onMouseLeave={(e) => e.currentTarget.style.transform = 'translateX(0)'}
-                >
-                  <span style={{ fontSize: 13 }}>{r.icon}</span>
-                  <span style={{
-                    flex: 1, fontSize: 10, fontWeight: 600, color: '#1e293b',
-                    overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
-                  }}>{r.title}</span>
-                  <span style={{ fontSize: 11, color: r.color, fontWeight: 700 }}>→</span>
-                </div>
-              ))}
-            </div>
-          </div>
+          <button onClick={() => navigate('/center')} style={{ padding: '10px 12px', borderRadius: 10, border: '1px solid #e2e8f0', background: '#fff', color: '#475569', fontSize: 12, cursor: 'pointer' }}>查看学习记录</button>
         </div>
       </div>
 
       <style>{`
+        @media (max-width: 720px) {
+          .vf-home { height: calc(100vh - 68px) !important; gap: 8px !important; }
+          .vf-home-aside { display: none !important; }
+          .vf-home-columns { gap: 0 !important; }
+          .chat-composer { gap: 5px !important; }
+        }
         .dot {
           display: inline-block;
           width: 6px; height: 6px;

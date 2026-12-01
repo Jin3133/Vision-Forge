@@ -1,4 +1,5 @@
-import { createContext, useContext, useState, useEffect, useCallback } from 'react'
+import { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react'
+import { DEMO_LEARN_STATE, useAuth } from './AuthContext.jsx'
 
 /**
  * 学习闭环共享状态层（中央状态机 · Task_State.json 的前端镜像）
@@ -98,10 +99,80 @@ const LearnContext = createContext(null)
 
 export function LearnProvider({ children }) {
   const [state, setState] = useState(loadInitial)
+  const { user: authUser, token, initialized: authInitialized } = useAuth()
+  const hydratedUserRef = useRef('')
+  const [hydratedAccount, setHydratedAccount] = useState('')
+  const [loadError, setLoadError] = useState('')
+  const [saveError, setSaveError] = useState('')
+  const [loadAttempt, setLoadAttempt] = useState(0)
+  const [saveAttempt, setSaveAttempt] = useState(0)
+  const lastSyncedRef = useRef('')
+
+  // 后端是账号学习状态的真源；账号命名的 localStorage 仅作为离线缓存。
+  useEffect(() => {
+    if (!authInitialized || !authUser?.username || !token) return
+    const username = authUser.username
+    const accountKey = `${STORAGE_KEY}:${username}`
+    let cancelled = false
+    hydratedUserRef.current = ''
+    setHydratedAccount('')
+    setLoadError('')
+    setSaveError('')
+    lastSyncedRef.current = ''
+    fetch('/api/learning-state', { headers: { Authorization: `Bearer ${token}` } })
+      .then(async response => {
+        if (!response.ok) throw new Error(`HTTP ${response.status}`)
+        return response.json()
+      })
+      .then(data => {
+        if (cancelled) return
+        let restored = data.state
+        if (!restored) {
+          try { restored = JSON.parse(localStorage.getItem(accountKey) || 'null') } catch (_) {}
+        }
+        if (!restored && username === 'demo_user') restored = DEMO_LEARN_STATE
+        const next = restored
+          ? { ...DEFAULT_STATE, ...restored, stagesVersion: STAGES_VERSION }
+          : { ...DEFAULT_STATE, stagesVersion: STAGES_VERSION }
+        lastSyncedRef.current = JSON.stringify(next)
+        setState(next)
+        try { localStorage.setItem(accountKey, JSON.stringify(next)) } catch (_) {}
+        hydratedUserRef.current = username
+        setHydratedAccount(username)
+      })
+      .catch(() => {
+        if (cancelled) return
+        // 未读到后台真源，不能把空白状态或过期缓存当作已加载数据再写回。
+        setLoadError('学习记录暂时无法加载，请检查网络后重试。已有记录不会被覆盖。')
+      })
+    return () => { cancelled = true }
+  }, [authInitialized, authUser?.username, token, loadAttempt])
 
   useEffect(() => {
-    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)) } catch (_) {}
-  }, [state])
+    const username = authUser?.username
+    if (!username || !token || hydratedUserRef.current !== username) return
+    const accountKey = `${STORAGE_KEY}:${username}`
+    try { localStorage.setItem(accountKey, JSON.stringify(state)) } catch (_) {}
+    const encoded = JSON.stringify(state)
+    if (encoded === lastSyncedRef.current) return
+    let cancelled = false
+    const timer = setTimeout(() => {
+      fetch('/api/learning-state', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: encoded,
+      }).then(response => {
+        if (!response.ok) throw new Error(`HTTP ${response.status}`)
+        if (!cancelled) {
+          lastSyncedRef.current = encoded
+          setSaveError('')
+        }
+      }).catch(() => {
+        if (!cancelled) setSaveError('学习记录尚未同步到账号，请重试保存。')
+      })
+    }, 500)
+    return () => { cancelled = true; clearTimeout(timer) }
+  }, [state, authUser?.username, token, saveAttempt])
 
   /* ── 首启引导 ── */
   const finishOnboarding = useCallback((goal, customGoal = '') => {
@@ -131,7 +202,15 @@ export function LearnProvider({ children }) {
       try { localStorage.removeItem(STORAGE_KEY) } catch (_) {}
       setState({ ...DEFAULT_STATE, stagesVersion: STAGES_VERSION })
     }
-    return () => { delete window.__vf_resetLearnState }
+    window.__vf_restoreLearnState = (nextState) => {
+      const restored = { ...DEFAULT_STATE, ...nextState, stagesVersion: STAGES_VERSION }
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(restored)) } catch (_) {}
+      setState(restored)
+    }
+    return () => {
+      delete window.__vf_resetLearnState
+      delete window.__vf_restoreLearnState
+    }
   }, [])
 
   /* ── 推进主线阶段 ── */
@@ -226,6 +305,11 @@ export function LearnProvider({ children }) {
     }))
   }, [])
 
+  const replaceLearnerPortrait = useCallback((portraitData) => {
+    if (!portraitData || typeof portraitData !== 'object') return
+    setState(s => ({ ...s, learnerPortrait: portraitData }))
+  }, [])
+
   const computePortraitFromAnswers = useCallback((answers) => {
     // 从 6 问答案计算 6 维能力数值（前端规则引擎）
     const dims = { ...DEFAULT_STATE.learnerPortrait.dimensions }
@@ -305,6 +389,11 @@ export function LearnProvider({ children }) {
   return (
     <LearnContext.Provider value={{
       ...state,
+      initialized: Boolean(authUser?.username && hydratedAccount === authUser.username),
+      loadError,
+      saveError,
+      retryLoad: () => setLoadAttempt(value => value + 1),
+      retrySave: () => setSaveAttempt(value => value + 1),
       blackboard,
       finishOnboarding,
       resetOnboarding,
@@ -313,6 +402,7 @@ export function LearnProvider({ children }) {
       updateKnowledge,
       submitModelFeedback,
       updateLearnerPortrait,
+      replaceLearnerPortrait,
       computePortraitFromAnswers,
     }}>
       {children}

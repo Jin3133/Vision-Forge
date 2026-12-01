@@ -1,3 +1,4 @@
+import { accountStorageKey } from './accountStorage.js'
 // src/api.js
 
 /**
@@ -11,22 +12,30 @@
  *
  * @param {string} userIntent - 用户输入
  * @param {string} sessionId - 会话ID
- * @param {object} callbacks - 回调函数 { onStage, onContent, onDone, onError }
+ * @param {object} callbacks - 回调函数 { onStage, onContent, onNavigate, onDone, onError }
  * @returns {AbortController} 用于取消请求
  */
+const authHeaders = (includeJson = false) => {
+  const token = localStorage.getItem('vf_auth_token') || sessionStorage.getItem('vf_auth_token') || '';
+  return {
+    ...(includeJson ? { 'Content-Type': 'application/json' } : {}),
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+  };
+};
+
 export const fetchPipelineStream = (userIntent, sessionId, callbacks = {}) => {
   if (!sessionId) {
-    sessionId = localStorage.getItem('vf_session_id') || 'session_' + Date.now().toString(36)
-    localStorage.setItem('vf_session_id', sessionId)
+    sessionId = localStorage.getItem(accountStorageKey('vf_session_id')) || 'session_' + Date.now().toString(36)
+    localStorage.setItem(accountStorageKey('vf_session_id'), sessionId)
   }
-  const { onStage, onContent, onDone, onError } = callbacks;
+  const { onStage, onContent, onNavigate, onDone, onError } = callbacks;
   const controller = new AbortController();
 
   (async () => {
     try {
       const response = await fetch('/api/chat', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders(true),
         body: JSON.stringify({
           user_intent: userIntent,
           session_id: sessionId
@@ -76,8 +85,8 @@ export const fetchPipelineStream = (userIntent, sessionId, callbacks = {}) => {
                     onError?.(event);
                     break;
                 }
-              } catch (_) {
-                // 忽略 JSON 解析错误
+              } catch (error) {
+                console.warn('[SSE] 事件解析或回调执行失败:', error, line);
               }
             }
           }
@@ -103,7 +112,7 @@ export const fetchPipelineResult = async (userIntent, sessionId = "default_sessi
   try {
     const response = await fetch('/api/chat', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders(true),
       body: JSON.stringify({ user_intent: userIntent, session_id: sessionId })
     });
     if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
@@ -124,7 +133,7 @@ export const fetchPipelineResult = async (userIntent, sessionId = "default_sessi
 export const generateLearningMaterial = async (sessionId, title = null, materialTypes = null) => {
   const res = await fetch('/api/learning-materials/generate', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: authHeaders(true),
     body: JSON.stringify({ session_id: sessionId, title, material_types: materialTypes }),
   });
   if (!res.ok) {
@@ -141,7 +150,7 @@ export const generateLearningMaterial = async (sessionId, title = null, material
 export const generateLearningMaterialsBatch = async (sessionId, materialTypes = null) => {
   const res = await fetch('/api/learning-materials/generate-batch', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: authHeaders(true),
     body: JSON.stringify({ session_id: sessionId, material_types: materialTypes }),
   });
   if (!res.ok) {
@@ -151,13 +160,64 @@ export const generateLearningMaterialsBatch = async (sessionId, materialTypes = 
   return res.json();
 };
 
+/** 从当前对话和学习证据生成 1-3 份按需资源。 */
+export const generateResourcesFromLearning = async ({ sessionId, materialTypes, topic = '', focus = '' }) => {
+  const res = await fetch('/api/learning-materials/generate-from-learning', {
+    method: 'POST',
+    headers: authHeaders(true),
+    body: JSON.stringify({
+      session_id: sessionId,
+      material_types: materialTypes,
+      topic: topic || null,
+      focus: focus || null,
+    }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || `HTTP ${res.status}`);
+  }
+  return res.json();
+};
+
+/** 实时执行 Architect → Tutor → Generator → Evaluator 资源流水线。 */
+export const streamResourcesFromLearning = async ({ sessionId, materialTypes, topic = '', focus = '' }, onEvent = () => {}) => {
+  const res = await fetch('/api/learning-materials/generate-from-learning-stream', {
+    method: 'POST',
+    headers: authHeaders(true),
+    body: JSON.stringify({ session_id: sessionId, material_types: materialTypes, topic: topic || null, focus: focus || null }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || `HTTP ${res.status}`);
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const chunks = buffer.split('\n\n');
+    buffer = chunks.pop() || '';
+    for (const chunk of chunks) {
+      const line = chunk.split('\n').find(item => item.startsWith('data: '));
+      if (!line) continue;
+      const event = JSON.parse(line.slice(6));
+      onEvent(event);
+      if (event.event === 'error') throw new Error(event.message || '资源生成失败');
+      if (event.event === 'done') return event.data;
+    }
+  }
+  throw new Error('资源生成连接提前结束');
+};
+
 /**
  * 获取讲义列表（可选 session_id 过滤）
  * GET /api/learning-materials
  */
 export const fetchLearningMaterials = async (sessionId = null) => {
   const params = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : '';
-  const res = await fetch(`/api/learning-materials${params}`);
+  const res = await fetch(`/api/learning-materials${params}`, { headers: authHeaders() });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
 };
@@ -167,7 +227,7 @@ export const fetchLearningMaterials = async (sessionId = null) => {
  * GET /api/learning-materials/{id}
  */
 export const fetchLearningMaterialById = async (id) => {
-  const res = await fetch(`/api/learning-materials/${id}`);
+  const res = await fetch(`/api/learning-materials/${id}`, { headers: authHeaders() });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
 };
@@ -177,7 +237,18 @@ export const fetchLearningMaterialById = async (id) => {
  * DELETE /api/learning-materials/{id}
  */
 export const deleteLearningMaterial = async (id) => {
-  const res = await fetch(`/api/learning-materials/${id}`, { method: 'DELETE' });
+  const res = await fetch(`/api/learning-materials/${id}`, { method: 'DELETE', headers: authHeaders() });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+};
+
+/** 获取经过审核的 GitHub 模型目录；该接口只读，不会下载或执行模型。 */
+export const fetchModelCatalog = async ({ taskType = '', runtimeStatus = '' } = {}) => {
+  const params = new URLSearchParams();
+  if (taskType) params.set('task_type', taskType);
+  if (runtimeStatus) params.set('runtime_status', runtimeStatus);
+  const suffix = params.toString() ? `?${params}` : '';
+  const res = await fetch(`/api/v1/model-catalog${suffix}`);
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
 };

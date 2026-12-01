@@ -1,18 +1,21 @@
+import { accountStorageKey } from '../accountStorage.js'
 import React, { useState, useEffect, useMemo } from 'react'
+import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
 import { useLearn } from '../LearnContext.jsx'
 import { useToasts, ToastStack } from '../components/resources/Toast'
-import { fetchLearningMaterials, generateLearningMaterial, generateLearningMaterialsBatch, fetchLearningMaterialById } from '../api.js'
+import { fetchLearningMaterials, fetchLearningMaterialById, fetchModelCatalog, streamResourcesFromLearning } from '../api.js'
 
 /* ══════════════ 演示资源数据 ══════════════ */
 const DEMO_RESOURCES = [
-  { id: 1, title: 'SAM模型从入门到实战', type: '讲义', emoji: '📚', color: '#3b82f6', bg: '#eff6ff', desc: '从零掌握视觉分割模型 SAM 的核心架构与微调方法', author: 'Architect 智能体', time: '4.5小时', icon: '📖' },
-  { id: 2, title: '计算机视觉知识思维导图', type: '思维导图', emoji: '🗺️', color: '#a855f7', bg: '#faf5ff', desc: 'Backbone/Neck/Head 全架构知识图谱一图掌握', author: 'Tutor 智能体', time: '2小时', icon: '🧠' },
-  { id: 3, title: 'SAM 模型练习题集', type: '练习题', emoji: '📝', color: '#22c55e', bg: '#f0fdf4', desc: '12道选择题+3道简答+2道编程实战题', author: 'Evaluator 智能体', time: '3小时', icon: '✏️' },
-  { id: 4, title: '图像分割教学PPT大纲', type: 'PPT大纲', emoji: '📊', color: '#f59e0b', bg: '#fffbeb', desc: '15页结构化幻灯片，覆盖从CNN到Transformer的分割演进', author: 'Generator 智能体', time: '1.5小时', icon: '📑' },
-  { id: 5, title: 'Attention 机制拓展阅读', type: '拓展阅读', emoji: '📄', color: '#ef4444', bg: '#fef2f2', desc: '5篇必读论文 + 阅读指南 + 思考题', author: 'Tutor 智能体', time: '6小时', icon: '📰' },
-  { id: 6, title: 'PyTorch 遥感图像分割实战', type: '实操案例', emoji: '💻', color: '#06b6d4', bg: '#ecfeff', desc: '环境配置→数据预处理→模型训练→结果分析完整流程', author: 'Generator 智能体', time: '8小时', icon: '🔬' },
-  { id: 7, title: 'YOLO 检测管线详解', type: '讲义', emoji: '📚', color: '#8b5cf6', bg: '#f5f3ff', desc: 'ResNet50+PAN+YOLO Head 完整检测管线解析', author: 'Architect 智能体', time: '5小时', icon: '📖' },
-  { id: 8, title: 'ViT 与 Transformer 架构精讲', type: '讲义', emoji: '📚', color: '#ec4899', bg: '#fdf2f8', desc: '从 Self-Attention 到 Vision Transformer 全面剖析', author: 'Tutor 智能体', time: '6小时', icon: '📖' },
+  { id: 1, title: 'SAM模型从入门到实战', type: '讲义', emoji: '📚', color: '#3b82f6', bg: '#eff6ff', desc: '从零理解视觉分割模型 SAM 的核心架构与微调方法', author: '平台示例', time: '约4.5小时', icon: '📖' },
+  { id: 2, title: '计算机视觉知识思维导图', type: '思维导图', emoji: '🗺️', color: '#a855f7', bg: '#faf5ff', desc: 'Backbone/Neck/Head 架构知识图谱示例', author: '平台示例', time: '约2小时', icon: '🧠' },
+  { id: 3, title: 'SAM 模型练习题集', type: '练习题', emoji: '📝', color: '#22c55e', bg: '#f0fdf4', desc: '选择题、简答题与编程练习的形式示例', author: '平台示例', time: '约3小时', icon: '✏️' },
+  { id: 4, title: '图像分割教学PPT大纲', type: 'PPT大纲', emoji: '📊', color: '#f59e0b', bg: '#fffbeb', desc: '结构化幻灯片大纲形式示例', author: '平台示例', time: '约1.5小时', icon: '📑' },
+  { id: 5, title: 'Attention 机制拓展阅读', type: '拓展阅读', emoji: '📄', color: '#ef4444', bg: '#fef2f2', desc: '论文阅读指南与思考题形式示例', author: '平台示例', time: '约6小时', icon: '📰' },
+  { id: 6, title: 'PyTorch 遥感图像分割实战', type: '实操案例', emoji: '💻', color: '#06b6d4', bg: '#ecfeff', desc: '环境、数据、训练与分析流程示例', author: '平台示例', time: '约8小时', icon: '🔬' },
+  { id: 7, title: 'YOLO 检测管线详解', type: '讲义', emoji: '📚', color: '#8b5cf6', bg: '#f5f3ff', desc: '检测管线讲解形式示例', author: '平台示例', time: '约5小时', icon: '📖' },
+  { id: 8, title: 'ViT 与 Transformer 架构精讲', type: '讲义', emoji: '📚', color: '#ec4899', bg: '#fdf2f8', desc: '从 Self-Attention 到 Vision Transformer 的讲解示例', author: '平台示例', time: '约6小时', icon: '📖' },
 ]
 
 /* ══════════════ 资源详情内容生成 ══════════════ */
@@ -22,7 +25,7 @@ function getResourceContent(item) {
     case '讲义':
       return `<div style="font-size:14px;line-height:1.9;color:#334155">
 <h3 style="color:#1e293b;margin-top:0">📖 ${t}</h3>
-<p>本讲义由 <b>AI 智能体</b> 根据你的学习画像自动生成，覆盖以下模块：</p>
+<p><b>这是内置示例内容，不代表系统已根据你的学习情况生成，也不构成掌握证明。</b></p>
 <h4 style="color:#3b82f6">一、核心概念</h4>
 <p>深入理解 ${t} 的基本原理与关键机制，从理论层面建立扎实的知识基础。</p>
 <h4 style="color:#3b82f6">二、架构设计</h4>
@@ -132,7 +135,7 @@ export default function Resources() {
   const learn = useLearn()
   const [searchParams] = (() => { try { return [new URLSearchParams(window.location.hash.split('?')[1] || '')] } catch (_) { return [new URLSearchParams()] } })()
   const urlTab = searchParams.get('tab') || 'recommend'
-  const [activeTab, setActiveTab] = useState(urlTab === 'generate' ? 'generate' : 'recommend')
+  const [activeTab, setActiveTab] = useState(['generate', 'models'].includes(urlTab) ? urlTab : 'recommend')
   const { toasts, pushToast, removeToast } = useToasts()
 
   // 详情弹窗
@@ -224,6 +227,7 @@ export default function Resources() {
         {[
           { key: 'recommend', label: '⭐ 推荐资源' },
           { key: 'generate', label: '✨ 资源生成' },
+          { key: 'models', label: '🧠 GitHub 模型' },
         ].map(tab => (
           <button key={tab.key} onClick={() => setActiveTab(tab.key)} style={{
             padding: '8px 18px', borderRadius: 8, border: 'none', cursor: 'pointer', fontSize: 13, fontWeight: 600,
@@ -240,8 +244,8 @@ export default function Resources() {
           <div style={{ background: 'linear-gradient(135deg,#eff6ff,#f5f3ff)', border: '1px solid #c7d2fe', borderRadius: 12, padding: '12px 16px', marginBottom: 16, display: 'flex', alignItems: 'center', gap: 10 }}>
             <span style={{ fontSize: 22 }}>🎯</span>
             <div>
-              <div style={{ fontSize: 13, fontWeight: 700, color: '#1e293b' }}>基于学习画像智能推荐</div>
-              <div style={{ fontSize: 11, color: '#64748b', marginTop: 2 }}>目标：{learn.goal === '自定义目标' ? (learn.customGoal || '自定义') : (learn.goal || '尚未选择')} · 阶段：{learn.stage || '主线中'}</div>
+              <div style={{ fontSize: 13, fontWeight: 700, color: '#1e293b' }}>内置示例资源</div>
+              <div style={{ fontSize: 11, color: '#64748b', marginTop: 2 }}>这些卡片用于展示资源形式，尚未根据当前会话进行个性化推荐；真实生成请切换到“资源生成”。</div>
             </div>
           </div>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(270px, 1fr))', gap: 14 }}>
@@ -251,7 +255,10 @@ export default function Resources() {
       )}
 
       {/* ─── 资源生成 Tab ─── */}
-      {activeTab === 'generate' && <GenerateTabContent />}
+      {activeTab === 'generate' && <GenerateTabContent pushToast={pushToast} />}
+
+      {/* ─── GitHub 模型目录 Tab ─── */}
+      {activeTab === 'models' && <ModelCatalogTab />}
 
       <DetailModal />
       <ToastStack toasts={toasts} onClose={removeToast} />
@@ -259,120 +266,205 @@ export default function Resources() {
   )
 }
 
-/* ══════════════ 资源生成 Tab 完整演示版 ══════════════ */
-function GenerateTabContent() {
-  const learn = useLearn()
-  const { pushToast } = useToasts()
-  const [genLoading, setGenLoading] = useState(false)
-  const [genDone, setGenDone] = useState(false)
-  const [activeModule, setActiveModule] = useState(null)
-  const [animating, setAnimating] = useState(false)
-  const [stepIdx, setStepIdx] = useState(-1)
-  const [elapsed, setElapsed] = useState(0)
-  const timerRef = React.useRef(null)
+function ModelCatalogTab() {
+  const [taskType, setTaskType] = useState('')
+  const [models, setModels] = useState([])
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
 
-  const DEMO_PACK = {
-    讲义: { icon: '📚', color: '#3b82f6', content: getResourceContent({ title: 'SAM 模型架构精讲', type: '讲义' }) },
-    思维导图: { icon: '🗺️', color: '#a855f7', content: getResourceContent({ title: '计算机视觉知识全景', type: '思维导图' }) },
-    练习题: { icon: '📝', color: '#22c55e', content: getResourceContent({ title: '视觉模型专项练习', type: '练习题' }) },
-    PPT大纲: { icon: '📊', color: '#f59e0b', content: getResourceContent({ title: '图像分割教学课件', type: 'PPT大纲' }) },
-    拓展阅读: { icon: '📄', color: '#ef4444', content: getResourceContent({ title: '必读论文推荐', type: '拓展阅读' }) },
-    实操案例: { icon: '💻', color: '#06b6d4', content: getResourceContent({ title: 'PyTorch 分割实战', type: '实操案例' }) },
-    动画演示: { icon: '🎬', color: '#ec4899', content: '' },
-  }
+  useEffect(() => {
+    let cancelled = false
+    setLoading(true)
+    setError('')
+    fetchModelCatalog({ taskType })
+      .then(data => { if (!cancelled) setModels(data.models || []) })
+      .catch(err => { if (!cancelled) setError(err.message || '模型目录加载失败') })
+      .finally(() => { if (!cancelled) setLoading(false) })
+    return () => { cancelled = true }
+  }, [taskType])
 
-  const handleGenerate = () => {
-    setGenLoading(true); setGenDone(false); setAnimating(true); setStepIdx(0); setElapsed(0)
-    const start = Date.now()
-    timerRef.current = setInterval(() => setElapsed(Date.now() - start), 50)
-    const steps = [
-      { delay: 800, idx: 1, log: '🏗️ Architect 解析需求 → 识别学习目标：SAM 模型微调' },
-      { delay: 1600, idx: 2, log: '📖 Tutor 检索源码 → 匹配 code_mirror/SE_Block.py' },
-      { delay: 2400, idx: 3, log: '📝 Generator 生成讲义 → 组装 Mermaid 拓扑图' },
-      { delay: 3000, idx: 4, log: '🔍 Evaluator 质量校验 → 论文基准比对完成' },
-    ]
-    steps.forEach(s => {
-      setTimeout(() => setStepIdx(s.idx), s.delay)
-    })
-    setTimeout(() => {
-      clearInterval(timerRef.current)
-      setElapsed(Date.now() - start)
-      setStepIdx(5)
-      setGenLoading(false)
-      setGenDone(true)
-      setAnimating(false)
-      pushToast({ type: 'success', title: '🎉 学习包生成完成！含 7 个模块', icon: '✅', duration: 3000 })
-    }, 3800)
-  }
-
-  useEffect(() => () => { if (timerRef.current) clearInterval(timerRef.current) }, [])
-
-  if (genDone) {
-    return <GeneratedPack modules={DEMO_PACK} active={activeModule} setActive={setActiveModule} onRegen={() => { setGenDone(false); setStepIdx(-1); setElapsed(0) }} />
-  }
-
-  const flowSteps = [
-    { icon: '🏗️', name: 'Architect', desc: '架构分析', color: '#38bdf8' },
-    { icon: '📖', name: 'Tutor', desc: '源码教研', color: '#a78bfa' },
-    { icon: '📝', name: 'Generator', desc: '资源生成', color: '#22d3ee' },
-    { icon: '🔍', name: 'Evaluator', desc: '质量评估', color: '#34d399' },
+  const taskOptions = [
+    ['', '全部任务'],
+    ['semantic_segmentation', '语义分割'],
+    ['object_detection', '目标检测'],
+    ['instance_segmentation', '实例分割'],
   ]
+
+  return <div>
+    <div style={{ background: 'linear-gradient(135deg,#eef2ff,#ecfeff)', border: '1px solid #bfdbfe', borderRadius: 13, padding: 18, marginBottom: 16 }}>
+      <div style={{ fontSize: 16, fontWeight: 800, color: '#1e3a8a' }}>受控 GitHub 模型目录</div>
+      <p style={{ fontSize: 12, lineHeight: 1.7, color: '#475569', margin: '6px 0 12px' }}>这里只展示经过审核并固定版本的官方来源。查看仓库不会自动下载权重；只有标记为“平台已验证”的模型才具备现阶段执行适配器。</p>
+      <div style={{ display: 'flex', gap: 7, flexWrap: 'wrap' }}>
+        {taskOptions.map(([value, label]) => <button key={value || 'all'} onClick={() => setTaskType(value)} style={{ padding: '6px 11px', borderRadius: 999, border: taskType === value ? '1px solid #4f46e5' : '1px solid #cbd5e1', background: taskType === value ? '#eef2ff' : '#fff', color: taskType === value ? '#4338ca' : '#475569', cursor: 'pointer', fontSize: 11, fontWeight: 650 }}>{label}</button>)}
+      </div>
+    </div>
+    {error && <div role="alert" style={{ padding: 12, borderRadius: 10, background: '#fef2f2', color: '#991b1b', fontSize: 12 }}>模型目录暂时无法加载：{error}</div>}
+    {loading ? <div style={{ padding: 36, textAlign: 'center', color: '#64748b' }}>正在读取模型来源…</div> :
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill,minmax(285px,1fr))', gap: 13 }}>
+        {models.map(model => {
+          const verified = model.runtime?.status === 'verified'
+          return <article key={model.id} style={{ background: '#fff', border: verified ? '1.5px solid #86efac' : '1px solid #e2e8f0', borderRadius: 13, padding: 16, boxShadow: '0 2px 8px rgba(15,23,42,.04)' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, alignItems: 'flex-start' }}>
+              <div><div style={{ fontSize: 10, fontWeight: 750, color: '#6366f1' }}>{model.provider} · {model.upstream_ref}</div><h3 style={{ fontSize: 15, color: '#1e293b', margin: '4px 0 0' }}>{model.display_name}</h3></div>
+              <span style={{ flexShrink: 0, padding: '3px 7px', borderRadius: 999, fontSize: 9, fontWeight: 750, background: verified ? '#dcfce7' : '#f1f5f9', color: verified ? '#166534' : '#64748b' }}>{verified ? '✓ 平台已验证' : '仅可阅读'}</span>
+            </div>
+            <p style={{ fontSize: 12, color: '#475569', lineHeight: 1.65, margin: '11px 0' }}>{model.teaching?.why_recommended}</p>
+            <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', marginBottom: 10 }}>{(model.task_types || []).map(task => <span key={task} style={{ fontSize: 9, padding: '3px 6px', borderRadius: 6, background: '#eff6ff', color: '#1d4ed8' }}>{task}</span>)}</div>
+            <div style={{ fontSize: 10, lineHeight: 1.65, color: '#64748b', padding: 9, background: '#f8fafc', borderRadius: 8 }}>
+              <div><strong>代码许可：</strong>{model.code_license}</div>
+              <div><strong>权重来源：</strong>{model.weights_source}</div>
+              <div><strong>运行状态：</strong>{verified ? `${model.runtime.framework} ${model.runtime.framework_version} 已完成无权重初始化` : '尚未接入本平台执行适配器'}</div>
+            </div>
+            <div style={{ fontSize: 10, color: '#9a3412', lineHeight: 1.55, marginTop: 9 }}>注意：{model.teaching?.limitations?.[0]}</div>
+            <a href={model.github_repo} target="_blank" rel="noreferrer" style={{ display: 'inline-flex', marginTop: 12, textDecoration: 'none', padding: '7px 10px', borderRadius: 8, background: '#111827', color: '#fff', fontSize: 11, fontWeight: 700 }}>在 GitHub 查看官方仓库 ↗</a>
+          </article>
+        })}
+      </div>}
+  </div>
+}
+
+/* ══════════════ 基于当前学习会话的真实资源生成 ══════════════ */
+function GenerateTabContent({ pushToast }) {
+  const sessionId = localStorage.getItem(accountStorageKey('vf_session_id')) || ''
+  const [genLoading, setGenLoading] = useState(false)
+  const [topic, setTopic] = useState('')
+  const [focus, setFocus] = useState('')
+  const [selectedTypes, setSelectedTypes] = useState(['概念讲解', '练习题'])
+  const [materials, setMaterials] = useState([])
+  const [preview, setPreview] = useState(null)
+  const [agentStages, setAgentStages] = useState({})
+  const [reviewResult, setReviewResult] = useState(null)
+  const [revisionMessage, setRevisionMessage] = useState('')
+  const resourceTypes = [
+    { name: '概念讲解', icon: '📘', desc: '围绕当前问题，用具体例子解释' },
+    { name: '对照卡', icon: '🗂️', desc: '比较容易混淆的概念与输出' },
+    { name: '练习题', icon: '✏️', desc: '用小题确认理解，不代替掌握判断' },
+    { name: '学习小结', icon: '🧭', desc: '按现有证据整理已讨论和待确认内容' },
+  ]
+
+  const loadMaterials = async () => {
+    if (!sessionId) return
+    try {
+      const response = await fetchLearningMaterials(sessionId)
+      setMaterials(response?.data?.items || [])
+    } catch (_) {}
+  }
+
+  useEffect(() => { loadMaterials() }, [sessionId])
+
+  const toggleType = (name) => {
+    setSelectedTypes(prev => prev.includes(name)
+      ? prev.filter(item => item !== name)
+      : prev.length < 3 ? [...prev, name] : prev)
+  }
+
+  const handleGenerate = async () => {
+    if (!sessionId) {
+      pushToast({ type: 'error', title: '请先在智能对话中提出一个问题', icon: '⚠️' })
+      return
+    }
+    if (!selectedTypes.length) {
+      pushToast({ type: 'error', title: '请至少选择一种资源', icon: '⚠️' })
+      return
+    }
+    setGenLoading(true)
+    setAgentStages({})
+    setReviewResult(null)
+    setRevisionMessage('')
+    try {
+      const data = await streamResourcesFromLearning(
+        { sessionId, materialTypes: selectedTypes, topic, focus },
+        event => {
+          if (event.event === 'stage') {
+            setAgentStages(prev => ({ ...prev, [event.agent]: { status: event.status, message: event.message } }))
+          } else if (event.event === 'revision') {
+            setRevisionMessage(event.message || 'Evaluator 要求修改，Generator 正在重新生成')
+          }
+        },
+      )
+      const generated = data?.materials || []
+      setReviewResult(data?.review || null)
+      setMaterials(prev => [...generated.map(item => ({ ...item, created_at: new Date().toISOString() })), ...prev])
+      if (generated[0]) setPreview(generated[0])
+      pushToast({ type: 'success', title: `已生成 ${generated.length} 份学习资源`, icon: '✅' })
+    } catch (error) {
+      pushToast({ type: 'error', title: '资源生成失败', detail: error.message, icon: '❌' })
+    } finally {
+      setGenLoading(false)
+    }
+  }
+
+  const openMaterial = async (item) => {
+    if (item.content) { setPreview(item); return }
+    try {
+      const response = await fetchLearningMaterialById(item.id)
+      setPreview({ ...item, content: response?.data?.content_html || '' })
+    } catch (error) {
+      pushToast({ type: 'error', title: '资源加载失败', detail: error.message, icon: '❌' })
+    }
+  }
 
   return (
     <div>
-      {/* 生成触发区 */}
-      <div style={{ background: 'linear-gradient(135deg,#ecfdf5,#d1fae5)', border: '1px solid #6ee7b7', borderRadius: 12, padding: 24, marginBottom: 20 }}>
-        <div style={{ textAlign: 'center', marginBottom: 16 }}>
-          <div style={{ fontSize: 36, marginBottom: 8 }}>🚀</div>
-          <h2 style={{ fontSize: 18, fontWeight: 800, color: '#065f46', margin: '0 0 4px' }}>一键生成完整学习包</h2>
-          <p style={{ fontSize: 13, color: '#047857', margin: 0 }}>四智能体协同，根据用户学情，生成完整学习资料</p>
+      <div style={{ background: 'linear-gradient(135deg,#eff6ff,#f5f3ff)', border: '1px solid #c7d2fe', borderRadius: 12, padding: 20, marginBottom: 18 }}>
+        <div style={{ marginBottom: 14 }}>
+          <h2 style={{ fontSize: 17, fontWeight: 800, color: '#1e3a8a', margin: '0 0 5px' }}>按当前问题生成学习资源</h2>
+          <p style={{ fontSize: 12, color: '#475569', margin: 0, lineHeight: 1.6 }}>资源会参考当前对话和已有作答证据。最多选择 3 种；生成内容不会被当作实验结果或掌握证明。</p>
         </div>
-        <div style={{ textAlign: 'center' }}>
-          <button onClick={handleGenerate} disabled={genLoading} style={{
-            padding: '12px 40px', borderRadius: 12, border: 'none', cursor: genLoading ? 'not-allowed' : 'pointer',
-            background: genLoading ? '#86efac' : 'linear-gradient(135deg,#10b981,#059669)',
-            color: '#fff', fontWeight: 800, fontSize: 15, letterSpacing: 1,
-            boxShadow: genLoading ? 'none' : '0 6px 24px rgba(16,185,129,0.35)',
-            transition: 'all 0.3s',
-          }}>{genLoading ? '⏳ 智能体协作中...' : '🎯 一键生成学习包'}</button>
-          {animating && <div style={{ fontSize: 12, color: '#047857', marginTop: 8 }}>已耗时 {Math.round(elapsed / 100) / 10}s</div>}
-        </div>
-      </div>
-
-      {/* 四智能体流水线动画 */}
-      {animating && (
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4,1fr)', gap: 12, marginBottom: 20 }}>
-          {flowSteps.map((s, i) => {
-            const status = i < stepIdx ? 'done' : i === stepIdx ? 'running' : 'waiting'
-            return (
-              <div key={i} style={{
-                background: status === 'running' ? `${s.color}12` : status === 'done' ? '#f0fdf4' : '#f8fafc',
-                border: `2px solid ${status === 'running' ? s.color : status === 'done' ? '#10b981' : '#e2e8f0'}`,
-                borderRadius: 12, padding: '16px 14px', textAlign: 'center', transition: 'all 0.3s',
-                boxShadow: status === 'running' ? `0 0 20px ${s.color}33` : 'none',
-              }}>
-                <div style={{ fontSize: 28, marginBottom: 6, animation: status === 'running' ? 'spin 1.5s linear infinite' : 'none' }}>
-                  {status === 'done' ? '✅' : s.icon}
-                </div>
-                <div style={{ fontSize: 14, fontWeight: 700, color: status === 'running' ? s.color : status === 'done' ? '#059669' : '#94a3b8' }}>{s.name}</div>
-                <div style={{ fontSize: 11, color: '#64748b', marginTop: 2 }}>{s.desc}</div>
-                <div style={{ fontSize: 10, fontWeight: 700, marginTop: 4, color: status === 'done' ? '#059669' : status === 'running' ? s.color : '#cbd5e1' }}>
-                  {status === 'done' ? '✓ 完成' : status === 'running' ? '⚡ 执行中...' : '○ 等待'}
-                </div>
-              </div>
-            )
+        <label style={{ display: 'block', fontSize: 12, fontWeight: 700, color: '#334155', marginBottom: 5 }}>学习主题（可选修正）</label>
+        <input value={topic} onChange={event => setTopic(event.target.value)} placeholder="留空时使用当前对话主题" style={{ width: '100%', boxSizing: 'border-box', padding: '9px 11px', border: '1px solid #cbd5e1', borderRadius: 8, fontSize: 12, marginBottom: 12 }} />
+        <label style={{ display: 'block', fontSize: 12, fontWeight: 700, color: '#334155', marginBottom: 5 }}>这次最想解决什么？</label>
+        <textarea value={focus} onChange={event => setFocus(event.target.value)} placeholder="例如：我还是分不清目标检测和分割的输出" rows={2} style={{ width: '100%', boxSizing: 'border-box', padding: '9px 11px', border: '1px solid #cbd5e1', borderRadius: 8, fontSize: 12, resize: 'vertical', marginBottom: 12 }} />
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4,1fr)', gap: 8, marginBottom: 14 }}>
+          {resourceTypes.map(item => {
+            const active = selectedTypes.includes(item.name)
+            return <button key={item.name} onClick={() => toggleType(item.name)} style={{ textAlign: 'left', padding: 10, borderRadius: 9, border: active ? '1.5px solid #4f46e5' : '1px solid #dbe3ee', background: active ? '#eef2ff' : '#fff', cursor: 'pointer' }}>
+              <div style={{ fontSize: 16 }}>{item.icon} <strong style={{ fontSize: 12, color: '#1e293b' }}>{item.name}</strong></div>
+              <div style={{ fontSize: 10, color: '#64748b', marginTop: 4, lineHeight: 1.45 }}>{item.desc}</div>
+            </button>
           })}
         </div>
-      )}
-
-      {/* 等待中的占位 */}
-      {!animating && !genDone && (
-        <div style={{ background: '#fff', borderRadius: 12, border: '1px solid #e2e8f0', padding: 40, textAlign: 'center' }}>
-          <div style={{ fontSize: 48, marginBottom: 12, opacity: 0.5 }}>🎬</div>
-          <h3 style={{ fontSize: 15, fontWeight: 700, color: '#94a3b8', margin: 0 }}>点击上方按钮，观看四智能体流水线演示</h3>
-          <p style={{ fontSize: 12, color: '#cbd5e1', marginTop: 4 }}>含动画生成过程 + 7 个可交互模块</p>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <button onClick={handleGenerate} disabled={genLoading} style={{ padding: '10px 24px', borderRadius: 9, border: 'none', background: genLoading ? '#a5b4fc' : '#4f46e5', color: '#fff', fontWeight: 700, cursor: genLoading ? 'wait' : 'pointer' }}>{genLoading ? '正在生成…' : `生成 ${selectedTypes.length} 份资源`}</button>
+          <span style={{ fontSize: 10, color: '#64748b' }}>当前会话：{sessionId ? '已识别，将以其中的真实对话为准' : '未识别'}</span>
         </div>
-      )}
+      </div>
+      {(genLoading || Object.keys(agentStages).length > 0) && <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4,1fr)', gap: 8, marginBottom: 18 }}>
+        {[
+          ['architect', '🏗️', 'Architect', '制定资源蓝图'],
+          ['tutor', '📖', 'Tutor', '编写教学底稿'],
+          ['generator', '📝', 'Generator', '制作资源成品'],
+          ['evaluator', '🔍', 'Evaluator', '审核内容边界'],
+        ].map(([key, icon, name, desc]) => {
+          const stage = agentStages[key] || { status: 'waiting', message: desc }
+          const color = stage.status === 'done' ? '#059669' : stage.status === 'running' ? '#4f46e5' : stage.status === 'failed' ? '#dc2626' : '#94a3b8'
+          return <div key={key} style={{ border: `1.5px solid ${color}55`, background: stage.status === 'running' ? '#eef2ff' : '#fff', borderRadius: 10, padding: 11 }}>
+            <div style={{ fontSize: 17 }}>{stage.status === 'done' ? '✅' : icon} <strong style={{ fontSize: 12, color }}>{name}</strong></div>
+            <div style={{ fontSize: 10, color: '#64748b', marginTop: 5, lineHeight: 1.45 }}>{stage.message || desc}</div>
+          </div>
+        })}
+        {revisionMessage && <div style={{ gridColumn: '1 / -1', padding: '8px 10px', background: '#fffbeb', border: '1px solid #fde68a', borderRadius: 8, color: '#92400e', fontSize: 11 }}>🔁 {revisionMessage}</div>}
+      </div>}
+      {reviewResult && <div style={{ marginBottom: 14, padding: '9px 11px', borderRadius: 9, background: reviewResult.approved ? '#ecfdf5' : '#fef2f2', color: reviewResult.approved ? '#065f46' : '#991b1b', fontSize: 11 }}>
+        Evaluator 审核：{reviewResult.score} 分 · {reviewResult.approved ? '通过内容审核' : '未通过'}
+      </div>}
+      <div style={{ background: '#fff', borderRadius: 12, border: '1px solid #e2e8f0', padding: 16 }}>
+        <div style={{ fontSize: 13, fontWeight: 700, color: '#1e293b', marginBottom: 10 }}>本会话已生成资源</div>
+        {!materials.length ? <div style={{ padding: 24, textAlign: 'center', color: '#94a3b8', fontSize: 12 }}>还没有生成资源。先从最能解决当前卡点的一种开始即可。</div> :
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill,minmax(220px,1fr))', gap: 10 }}>
+            {materials.map(item => <button key={`${item.id}-${item.material_type}`} onClick={() => openMaterial(item)} style={{ padding: 12, textAlign: 'left', border: '1px solid #e2e8f0', borderRadius: 9, background: '#fff', cursor: 'pointer' }}>
+              <div style={{ fontSize: 11, color: '#4f46e5', fontWeight: 700 }}>{item.material_type}</div>
+              <div style={{ fontSize: 12, color: '#1e293b', fontWeight: 600, marginTop: 4, lineHeight: 1.45 }}>{item.title}</div>
+              <div style={{ fontSize: 10, color: '#94a3b8', marginTop: 7 }}>点击查看内容</div>
+            </button>)}
+          </div>}
+      </div>
+      {preview && <div style={{ position: 'fixed', inset: 0, zIndex: 2000, background: 'rgba(15,23,42,.58)', display: 'flex', alignItems: 'center', justifyContent: 'center' }} onClick={() => setPreview(null)}>
+        <div style={{ width: 'min(820px,92vw)', maxHeight: '86vh', overflow: 'auto', background: '#fff', borderRadius: 14, padding: 24 }} onClick={event => event.stopPropagation()}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, marginBottom: 12 }}><div><div style={{ color: '#4f46e5', fontSize: 11, fontWeight: 700 }}>{preview.material_type}</div><h2 style={{ fontSize: 17, color: '#1e293b', margin: '4px 0 0' }}>{preview.title}</h2></div><button onClick={() => setPreview(null)} style={{ border: 0, width: 32, height: 32, borderRadius: 16, cursor: 'pointer' }}>✕</button></div>
+          <div className="generated-markdown" style={{ fontSize: 13, lineHeight: 1.8, color: '#334155' }}><ReactMarkdown remarkPlugins={[remarkGfm]}>{preview.content || ''}</ReactMarkdown></div>
+        </div>
+      </div>}
     </div>
   )
 }

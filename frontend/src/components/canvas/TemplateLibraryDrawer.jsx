@@ -30,7 +30,7 @@ export function TemplateLibraryDrawer({ open, onClose, onPick }) {
           <div style={{ flex: 1 }}>
             <div style={{ fontSize: 14, fontWeight: 700, color: '#0f172a' }}>模板库</div>
             <div style={{ fontSize: 11, color: '#64748b' }}>
-              {TEMPLATES.length} 个经典模板 · 一键加载到画布
+              {TEMPLATES.length} 个分层教学模板 · 一键加载到画布
             </div>
           </div>
           <button onClick={onClose} aria-label="关闭"
@@ -82,8 +82,11 @@ export function TemplateLibraryDrawer({ open, onClose, onPick }) {
                 <div style={{ fontSize: 11.5, color: '#64748b', marginBottom: 4 }}>
                   {t.desc}
                 </div>
+                <div style={{ fontSize: 10.5, color: '#475569', marginBottom: 5, lineHeight: 1.45 }}>
+                  <strong>学习目标：</strong>{t.goal}
+                </div>
                 <div style={{ fontSize: 10.5, color: '#94a3b8' }}>
-                  {t.nodes.length} 节点 · {t.edges.length} 连线
+                  {t.task} · {t.level} · {t.nodes.length} 节点 · {t.edges.length} 连线
                 </div>
               </div>
               <button style={{

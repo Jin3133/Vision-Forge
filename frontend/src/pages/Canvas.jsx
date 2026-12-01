@@ -1,8 +1,10 @@
+import { accountStorageKey } from '../accountStorage.js'
 import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react'
 import { useLocation, Link, useNavigate } from 'react-router-dom'
 import { ReactFlow, Background, Controls, useNodesState, useEdgesState, addEdge, Handle, Position, MiniMap, useReactFlow, ReactFlowProvider } from '@xyflow/react'
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Cell } from 'recharts'
 import '@xyflow/react/dist/style.css'
+import { useAuth } from '../AuthContext.jsx'
 import { useLearn } from '../LearnContext.jsx'
 import { useHistory } from '../components/canvas/useHistory'
 import { useAutosave } from '../components/canvas/useAutosave'
@@ -13,6 +15,7 @@ import { VersionHistoryDrawer } from '../components/canvas/VersionHistoryDrawer'
 import { TemplateLibraryDrawer } from '../components/canvas/TemplateLibraryDrawer'
 import { CanvasTopBar } from '../components/canvas/CanvasTopBar'
 import { SourceCodeDrawer } from '../components/canvas/SourceCodeDrawer'
+import { CodeExportDrawer } from '../components/canvas/CodeExportDrawer'
 import { TEMPLATES } from '../components/canvas/templates'
 import '../components/canvas/canvas-extras.css'
 
@@ -43,57 +46,24 @@ const CATALOG_NODES = {
   PROCESSING: ['Resize', 'Normalize', 'Random_Flip', 'NMS'],
 }
 
+const MVP_EXECUTION_LEVEL = {
+  Resize: 'supported', Normalize: 'supported', Random_Flip: 'supported',
+  ResNet50: 'supported', ViT_Base: 'supported', Swin_Transformer: 'supported', EfficientNetV2: 'supported',
+  Classification_Head: 'supported', BitFit: 'conditional',
+}
+
+const EXECUTABLE_BACKBONES = ['ResNet50', 'ViT_Base', 'Swin_Transformer', 'EfficientNetV2']
+
+function analyzeMvpReadiness(nodes) {
+  const names = nodes.map(n => n.data?.label || '')
+  const unsupported = names.filter(name => !MVP_EXECUTION_LEVEL[name])
+  const backboneCount = names.filter(name => EXECUTABLE_BACKBONES.includes(name)).length
+  const missing = [...(backboneCount === 0 ? ['主干网络'] : []), ...(!names.includes('Classification_Head') ? ['Classification_Head'] : [])]
+  return { ready: nodes.length > 0 && unsupported.length === 0 && missing.length === 0 && backboneCount === 1, unsupported: [...new Set(unsupported)], missing }
+}
+
 /* 向后兼容别名：让旧代码中 nodeColors[type] 仍然可用 */
 const nodeColors = CATEGORY_STYLE
-
-/* 算子 → 学习画像知识点映射 */
-const NODE_TO_KNOWLEDGE = {
-  SAM_ViT_H: ['SAM', 'ViT'], SAM_ViT_B: ['SAM', 'ViT'], MobileSAM: ['SAM', '轻量化'],
-  FastSAM: ['SAM', '实时分割'], DINO_v2: ['DINO', '自监督'], Swin_Transformer: ['Swin', 'Transformer'],
-  ViT_Base: ['ViT', 'Transformer'], ResNet50: ['ResNet', 'CNN'], EfficientNetV2: ['EfficientNet', '轻量化'],
-  LoRA_Sampler: ['LoRA', '参数高效'], Conv_Adapter: ['Adapter', '微调'], IA3: ['微调', '轻量化'],
-  AdapterFormer: ['Adapter', 'Transformer'], BitFit: ['微调', 'Bias'],
-  Feature_Pyramid: ['FPN', '多尺度'], BiFPN: ['BiFPN', '特征融合'], ASPP: ['ASPP', '空洞卷积'],
-  PPM: ['PPM', '池化'], PAN: ['PAN', '路径聚合'],
-  Classification_Head: ['分类'], Instance_Segmentor: ['实例分割'], Semantic_Segmentor: ['语义分割'],
-  YOLO_Detect_Head: ['YOLO', '检测'], BBox_Predictor: ['检测', '边界框'],
-  Anomaly_Detector: ['异常检测'], Keypoint_Detector: ['关键点'], Mask_Decoder: ['分割', '掩码'],
-  Resize: ['预处理'], Normalize: ['预处理'], Random_Flip: ['数据增强'], NMS: ['后处理'],
-}
-
-/* 根据画布推导已掌握 / 待加强知识点 */
-function deriveFeedbackFromCanvas(nodes, edges) {
-  const used = new Set()
-  nodes.forEach(n => {
-    const name = n.data?.label || n.data?.name || ''
-    const keys = NODE_TO_KNOWLEDGE[name] || []
-    keys.forEach(k => used.add(k))
-  })
-  const mastered = []
-  const weak = []
-  const backboneCount = nodes.filter(n => n.type === 'BACKBONE').length
-  const headCount = nodes.filter(n => n.type === 'HEAD').length
-  used.forEach(k => {
-    if (edges.length >= nodes.length - 1 && backboneCount >= 1 && headCount >= 1) {
-      mastered.push(k)
-    } else if (backboneCount === 0 || headCount === 0) {
-      weak.push(k)
-    } else {
-      mastered.push(k)
-    }
-  })
-  return {
-    mastered: [...new Set(mastered)],
-    weak: [...new Set(weak)],
-    summary: backboneCount >= 1 && headCount >= 1 && edges.length >= nodes.length - 1
-      ? `已搭建 ${nodes.length} 节点 / ${edges.length} 连线的完整管线（含 BACKBONE + HEAD），模型工坊给出的反馈已写入学习画像。`
-      : backboneCount === 0
-        ? `❌ 缺少 BACKBONE 主干网络，模型无法提取特征。`
-        : headCount === 0
-          ? `❌ 缺少 HEAD 输出头，模型无法产生预测。`
-          : `画布还不完整（${nodes.length} 节点 / ${edges.length} 连线），建议补充连线形成完整数据流。`,
-  }
-}
 
 /* ReactFlow 节点组件 —— 按类别渲染不同颜色 */
 const CatalogNode = ({ data, type, selected }) => {
@@ -134,69 +104,6 @@ const nodeTypes = {
   PROCESSING: (p) => <CatalogNode {...p} type="PROCESSING" />,
 }
 
-// ==================== 模型对比数据（从画布节点动态计算） ====================
-// Backbone 基准精度映射
-const BACKBONE_BASELINE = {
-  'SAM_ViT_H': 92, 'SAM_ViT_B': 89, 'MobileSAM': 86, 'FastSAM': 84,
-  'DINO_v2': 90, 'Swin_Transformer': 88, 'ViT_Base': 87,
-  'ResNet50': 85, 'EfficientNetV2': 84,
-}
-const ADAPTER_BONUS = { 'LoRA_Sampler': 3, 'Conv_Adapter': 2, 'IA3': 2, 'AdapterFormer': 2, 'BitFit': 1 }
-const NECK_BONUS = { 'Feature_Pyramid': 3, 'BiFPN': 4, 'ASPP': 1, 'PPM': 1, 'PAN': 2 }
-
-function calcMetrics(nodes) {
-  if (!nodes || nodes.length === 0) return { 精度: 0, 速度: 0, 内存: 0 }
-  const names = nodes.map(n => (typeof n.data?.label === 'string') ? n.data.label : (n.name || ''))
-  // 精度：取 backbone 基准 + adapter bonus + neck bonus
-  const backbone = names.find(n => BACKBONE_BASELINE[n]) || ''
-  let acc = BACKBONE_BASELINE[backbone] || 82
-  names.forEach(n => { acc += ADAPTER_BONUS[n] || 0; acc += NECK_BONUS[n] || 0 })
-  acc = Math.min(99, acc + Math.floor(Math.random() * 3)) // 微量随机模拟评估差异
-  // 速度：节点越多越慢
-  const speed = Math.max(30, 100 - nodes.length * 5 + Math.floor(Math.random() * 8))
-  // 内存：每节点约 40-100MB
-  const mem = nodes.length * 50 + Math.floor(Math.random() * 80)
-  return { 精度: acc, 速度: speed, 内存: mem }
-}
-
-function getCompareData(currentNodes) {
-  // 从 Canvas 快照生成对比数据
-  let snapshots = []
-  try { snapshots = JSON.parse(localStorage.getItem('vf_canvas_snapshots') || '[]') } catch (_) {}
-  const items = []
-  // 当前画布作为第一个
-  if (currentNodes && currentNodes.length > 0) {
-    const m = calcMetrics(currentNodes)
-    items.push({ name: '当前画布', 精度: m.精度, 速度: m.速度, 内存: m.内存 })
-  }
-  // 历史快照
-  snapshots.slice(0, 3).forEach((s, i) => {
-    if (s.nodes && s.nodes.length > 0) {
-      const m = calcMetrics(s.nodes)
-      items.push({ name: s.label || `快照 ${i + 1}`, 精度: m.精度, 速度: m.速度, 内存: m.内存 })
-    }
-  })
-  // 兜底：如果没有任何数据，给默认演示
-  if (items.length === 0) {
-    items.push({ name: '当前画布', 精度: 85, 速度: 80, 内存: 300 })
-  }
-  return items
-}
-
-function getPresetModels(currentNodes) {
-  let snapshots = []
-  try { snapshots = JSON.parse(localStorage.getItem('vf_canvas_snapshots') || '[]') } catch (_) {}
-  const models = []
-  snapshots.slice(0, 4).forEach((s, i) => {
-    if (s.nodes && s.nodes.length > 0) {
-      const names = s.nodes.map(n => n.data?.label || n.name || '?').join(' + ')
-      const m = calcMetrics(s.nodes)
-      models.push({ id: i + 1, name: s.label || `模型 ${i + 1}`, type: '自定义', accuracy: m.精度, size: `${m.内存}MB`, description: names.slice(0, 3).join(' + ') })
-    }
-  })
-  return models
-}
-
 // ==================== 空状态组件 ====================
 const EmptyCanvasHint = () => (
   <div style={{
@@ -217,14 +124,16 @@ const EmptyCanvasHint = () => (
 
 // ==================== 主组件 ====================
 export default function Canvas() {
+  const { user, token } = useAuth()
   return (
     <ReactFlowProvider>
-      <CanvasInner />
+      <CanvasInner key={`${user?.username}:${token}`} />
     </ReactFlowProvider>
   )
 }
 
 function CanvasInner() {
+  const { user, token } = useAuth()
   const location = useLocation()
   const urlParams = new URLSearchParams(location.search)
   /* tab 映射：兼容旧 build → workshop */
@@ -236,18 +145,38 @@ function CanvasInner() {
   const [edges, setEdges, onEdgesChange] = useEdgesState([])
   const [evalResult, setEvalResult] = useState(null)
   const [saveStatus, setSaveStatus] = useState(null)
-  const [savedModels, setSavedModels] = useState([])
+  const [trackedExperiments, setTrackedExperiments] = useState([])
+  const [datasets, setDatasets] = useState([])
+  const [selectedDatasetVersion, setSelectedDatasetVersion] = useState('dsv_builtin_cifar10')
+  const [datasetUploadLoading, setDatasetUploadLoading] = useState(false)
+  const [annotationProjects, setAnnotationProjects] = useState([])
+  const [annotationActionLoading, setAnnotationActionLoading] = useState(false)
   const [stageToast, setStageToast] = useState(null) // 全局主线推进 toast
   const [aiReview, setAiReview] = useState(null) // AI 导师点评结果
   const [aiReviewLoading, setAiReviewLoading] = useState(false)
+  const [compileResult, setCompileResult] = useState(null)
+  const [compileLoading, setCompileLoading] = useState(false)
+  const [activeExperiment, setActiveExperiment] = useState(null)
+  const [trainingActionLoading, setTrainingActionLoading] = useState(false)
+  const [catalogNodes, setCatalogNodes] = useState(CATALOG_NODES)
+  const [executionLevels, setExecutionLevels] = useState(MVP_EXECUTION_LEVEL)
+  const [activeTemplate, setActiveTemplate] = useState(null)
   const reactFlowWrapper = useRef(null)
 
   /* ───── 新增：撤销/重做 / 自动保存 / Toast / Drawer 状态 ───── */
   const { toasts, push: pushToast, remove: removeToast } = useToasts()
 
-  // 模型对比数据：从当前画布节点 + 历史快照动态计算
-  const compareData = useMemo(() => getCompareData(nodes), [nodes])
-  const presetModels = useMemo(() => getPresetModels(nodes), [nodes])
+  // 模型对比只使用真实训练结果，不再以随机模拟值冒充实验指标。
+  const compareData = useMemo(() => trackedExperiments
+    .filter(item => item.state === 'COMPLETED' && item.metrics)
+    .slice(0, 4)
+    .map(item => ({
+      name: item.title,
+      精度: Number(((item.metrics.best_validation_accuracy || 0) * 100).toFixed(2)),
+      训练时长: item.metrics.duration_seconds,
+      训练损失: item.metrics.final_train_loss,
+      可训练参数: item.metrics.trainable_parameters,
+    })), [trackedExperiments])
 
   // 历史快照：镜像 nodes/edges，撤销/重做时回写
   // 关键设计：用 useState 单独存一份"上一帧 + 下一帧"，避免和 useNodesState 的高频变更打架
@@ -257,6 +186,7 @@ function CanvasInner() {
 
   // 自动保存 hook
   const {
+    ready: canvasReady, error: canvasSaveError, savedModels, saveNamed, removeSaved, downloadBackup,
     status: autosaveStatus,
     lastSavedAt,
     saveNow,
@@ -264,7 +194,12 @@ function CanvasInner() {
     restoreVersion,
     removeVersion,
   } = useAutosave({
-    nodes, edges,
+    nodes, edges, datasetVersion: selectedDatasetVersion, username: user?.username, token,
+    onRestore: (draft) => {
+      setNodes(draft?.nodes || [])
+      setEdges(draft?.edges || [])
+      setSelectedDatasetVersion(draft?.datasetVersion || 'dsv_builtin_cifar10')
+    },
     onSave: (record) => {
       if (record.reason === 'auto') {
         // 静默，仅顶部状态变化
@@ -281,6 +216,7 @@ function CanvasInner() {
   /* 教研智能体工作台：源码伴读 Drawer（独立于 NodeDetailDrawer） */
   const [sourceDrawerOpen, setSourceDrawerOpen] = useState(false)
   const [sourceNodeType, setSourceNodeType] = useState(null)
+  const [codeExportOpen, setCodeExportOpen] = useState(false)
 
   const detailNode = useMemo(
     () => detailNodeId ? nodes.find((n) => n.id === detailNodeId) : null,
@@ -324,21 +260,87 @@ function CanvasInner() {
   const canRedo = historyRef.current.future.length > 0
   const { screenToFlowPosition } = useReactFlow()
 
+
+  // 刷新页面后继续查询同一个实验；终态到达后停止轮询。
   useEffect(() => {
-    const saved = localStorage.getItem('vf_savedModels')
-    if (saved) setSavedModels(JSON.parse(saved))
+    const experimentId = activeExperiment?.id || localStorage.getItem(`vf_active_experiment_id:${user?.username}`)
+    if (!experimentId) return undefined
+    const terminal = ['COMPLETED', 'FAILED', 'CANCELLED']
+    let stopped = false
+    const poll = async () => {
+      const token = localStorage.getItem('vf_auth_token') || sessionStorage.getItem('vf_auth_token') || ''
+      try {
+        const response = await fetch(`/api/v1/experiments/${experimentId}`, { headers: { Authorization: `Bearer ${token}` } })
+        if (!response.ok) return
+        const result = await response.json()
+        if (!stopped) setActiveExperiment(result.data)
+        if (terminal.includes(result.data.state)) localStorage.removeItem(`vf_active_experiment_id:${user?.username}`)
+      } catch (_) { /* 暂时离线时保留任务 ID，恢复后继续查询 */ }
+    }
+    poll()
+    const timer = setInterval(() => {
+      if (!terminal.includes(activeExperiment?.state)) poll()
+    }, 1500)
+    return () => { stopped = true; clearInterval(timer) }
+  }, [activeExperiment?.id, activeExperiment?.state])
+
+  useEffect(() => {
+    if (!['record', 'compare'].includes(activeTab)) return
+    const token = localStorage.getItem('vf_auth_token') || sessionStorage.getItem('vf_auth_token') || ''
+    fetch('/api/v1/experiments', { headers: { Authorization: `Bearer ${token}` } })
+      .then(response => response.ok ? response.json() : Promise.reject(new Error('experiments unavailable')))
+      .then(result => setTrackedExperiments(result.data || []))
+      .catch(() => setTrackedExperiments([]))
+  }, [activeTab, activeExperiment?.state])
+
+  const refreshDatasets = useCallback(() => {
+    const token = localStorage.getItem('vf_auth_token') || sessionStorage.getItem('vf_auth_token') || ''
+    return fetch('/api/v1/datasets', { headers: { Authorization: `Bearer ${token}` } })
+      .then(response => response.ok ? response.json() : Promise.reject(new Error('datasets unavailable')))
+      .then(result => setDatasets(result.data || []))
+      .catch(() => setDatasets([]))
+  }, [])
+
+  const refreshAnnotationProjects = useCallback(() => {
+    const token = localStorage.getItem('vf_auth_token') || sessionStorage.getItem('vf_auth_token') || ''
+    return fetch('/api/v1/annotation-projects', { headers: { Authorization: `Bearer ${token}` } })
+      .then(response => response.ok ? response.json() : Promise.reject(new Error('annotations unavailable')))
+      .then(result => setAnnotationProjects(result.data || []))
+      .catch(() => setAnnotationProjects([]))
+  }, [])
+
+  useEffect(() => { refreshDatasets(); refreshAnnotationProjects() }, [refreshDatasets, refreshAnnotationProjects])
+
+  // 后端目录是能力定义的唯一事实来源；离线时使用冻结的 MVP 快照兜底。
+  useEffect(() => {
+    fetch('/api/v1/node-catalog')
+      .then(response => response.ok ? response.json() : Promise.reject(new Error('catalog unavailable')))
+      .then(payload => {
+        const nextCatalog = {}
+        const nextLevels = {}
+        Object.entries(payload.catalog || {}).forEach(([category, group]) => {
+          nextCatalog[category] = (group.nodes || []).map(node => node.name)
+          ;(group.nodes || []).forEach(node => {
+            nextLevels[node.name] = node.capabilities?.execution_level || 'teaching_only'
+          })
+        })
+        if (Object.keys(nextCatalog).length > 0) setCatalogNodes(nextCatalog)
+        if (Object.keys(nextLevels).length > 0) setExecutionLevels(nextLevels)
+      })
+      .catch(() => {})
   }, [])
 
   // Canvas 自动同步到后端黑板（debounce 2s，每次节点/边变动后推送）
   useEffect(() => {
-    const urlParams = new URLSearchParams(window.location.search)
-    const sid = urlParams.get('session') || localStorage.getItem('vf_session_id')
+    if (!canvasReady) return
+    const urlParams = new URLSearchParams(location.search)
+    const sid = urlParams.get('session') || localStorage.getItem(accountStorageKey('vf_session_id', user?.username))
     if (!sid) return
     const timer = setTimeout(async () => {
       try {
         await fetch('/api/canvas/sync', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
           body: JSON.stringify({
             session_id: sid,
             sandbox_config: {
@@ -350,7 +352,7 @@ function CanvasInner() {
       } catch (_) { /* 静默失败，Canvas 不依赖网络 */ }
     }, 2000)  // 2 秒防抖
     return () => clearTimeout(timer)
-  }, [nodes, edges])
+  }, [nodes, edges, canvasReady, token])
 
   const onConnect = useCallback((params) => {
     // ── 非法连线校验 ──
@@ -381,11 +383,11 @@ function CanvasInner() {
     const newNode = {
       id: `node-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
       type,
-      data: { label },
+      data: { label, executionLevel: executionLevels[label] || 'teaching_only' },
       position: position || { x: 240 + Math.random() * 120, y: 140 + Math.random() * 120 },
     }
     setNodes((prev) => [...prev, newNode])
-  }, [setNodes, pushHistory])
+  }, [setNodes, pushHistory, executionLevels])
 
   // 点击侧栏按钮时的兜底：默认位置加入
   const addNode = (type, label) => addNodeAt(type, label)
@@ -410,28 +412,12 @@ function CanvasInner() {
     addNodeAt(category, nodeName, position)
   }, [screenToFlowPosition, addNodeAt])
 
-  const loadExample = () => {
-    pushHistory()
-    setNodes([
-      { id: '1', type: 'BACKBONE', data: { label: 'SAM_ViT_B' }, position: { x: 60, y: 140 } },
-      { id: '2', type: 'NECK', data: { label: 'Feature_Pyramid' }, position: { x: 300, y: 80 } },
-      { id: '3', type: 'ADAPTER', data: { label: 'LoRA_Sampler' }, position: { x: 540, y: 140 } },
-      { id: '4', type: 'HEAD', data: { label: 'Mask_Decoder' }, position: { x: 780, y: 140 } },
-    ])
-    setEdges([
-      { id: 'e1-2', source: '1', target: '2', animated: true, style: { stroke: '#3b82f6', strokeWidth: 2 } },
-      { id: 'e2-3', source: '2', target: '3', animated: true, style: { stroke: '#3b82f6', strokeWidth: 2 } },
-      { id: 'e3-4', source: '3', target: '4', animated: true, style: { stroke: '#3b82f6', strokeWidth: 2 } },
-    ])
-    setEvalResult(null)
-    pushToast({ type: 'success', title: '已加载示例', detail: 'SAM_ViT_B → FPN → LoRA → Mask_Decoder', icon: '✨' })
-  }
-
   const clearCanvas = () => {
     if (nodes.length === 0 && edges.length === 0) return
     pushHistory()
     setNodes([])
     setEdges([])
+    setActiveTemplate(null)
     setEvalResult(null)
     pushToast({ type: 'info', title: '画布已清空', icon: '🗑', duration: 1500 })
   }
@@ -455,6 +441,7 @@ function CanvasInner() {
     }))
     setNodes(newNodes)
     setEdges(newEdges)
+    setActiveTemplate({ id: tpl.id, name: tpl.name, goal: tpl.goal, task: tpl.task, level: tpl.level, checkpoints: tpl.checkpoints || [], executable: tpl.executable })
     setEvalResult(null)
     setTemplateDrawerOpen(false)
     pushToast({
@@ -468,8 +455,12 @@ function CanvasInner() {
   /** 从版本记录恢复 */
   const restoreFromVersion = useCallback((v) => {
     pushHistory()
+    setCompileResult(null)
+    setEvalResult(null)
+    setActiveTemplate(null)
     setNodes(v.nodes)
     setEdges(v.edges)
+    setSelectedDatasetVersion(v.datasetVersion || 'dsv_builtin_cifar10')
     setVersionDrawerOpen(false)
     pushToast({
       type: 'info',
@@ -480,29 +471,18 @@ function CanvasInner() {
   }, [setNodes, setEdges, pushHistory, pushToast])
 
   /** 手动保存：复用 useAutosave 的 saveNow，并触发"主线推进 toast"（保留原有行为） */
-  const handleManualSave = useCallback(() => {
+  const handleManualSave = useCallback(async () => {
     if (nodes.length === 0) {
       pushToast({ type: 'warning', title: '画布为空', detail: '请先添加节点再保存', icon: '⚠️' })
       return
     }
-    saveNow('manual')
-    /* 保留原有联动逻辑（不破坏业务） */
-    const fb = deriveFeedbackFromCanvas(nodes, edges)
-    learn.submitModelFeedback(fb)
-    const nextStageName = learn.mainStages?.[learn.currentStageIdx + 1]?.title
-    if (nextStageName) {
-      setStageToast({
-        icon: '🎉',
-        title: '主线任务已推进',
-        detail: `${learn.mainStages[learn.currentStageIdx]?.title || '当前阶段'} → ${nextStageName}`,
-      })
-    } else {
-      setStageToast({
-        icon: '✅',
-        title: '模型已保存',
-        detail: '5 阶段主线已全部完成，可前往"实验记录"继续编辑',
-      })
-    }
+    if (!await saveNow('manual')) return
+    // 保存画布是实践行为，不直接等同于已经掌握相关知识。
+    setStageToast({
+      icon: '✅',
+      title: '模型草稿已保存',
+      detail: '可继续预编译、导出代码或运行实验；Evaluator 会结合后续证据更新画像。',
+    })
     setTimeout(() => setStageToast(null), 3500)
   }, [nodes, edges, saveNow, learn, pushToast])
 
@@ -514,11 +494,12 @@ function CanvasInner() {
     setEvalResult({ valid: true, score: '计算中...', suggest: '⏳ 评估智能体正在分析拓扑结构...' })
 
     try {
-      const urlParams = new URLSearchParams(window.location.search)
+      const urlParams = new URLSearchParams(location.search)
       const sessionFromUrl = urlParams.get('session') || ''
       const payload = {
-        session_id: sessionFromUrl || localStorage.getItem('vf_session_id') || 'canvas_' + Date.now().toString(36),
+        session_id: sessionFromUrl || localStorage.getItem(accountStorageKey('vf_session_id', user?.username)) || 'canvas_' + Date.now().toString(36),
         user_intent: "评估当前画板配置",
+        experiment_id: activeExperiment?.id || localStorage.getItem(`vf_active_experiment_id:${user?.username}`) || null,
         sandbox_config: {
           nodes: nodes.map(n => ({
             id: n.id,
@@ -535,7 +516,7 @@ function CanvasInner() {
 
       const response = await fetch('/api/v1/agent/evaluate', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify(payload)
       });
 
@@ -550,9 +531,6 @@ function CanvasInner() {
           details: data.feedback,
           validation: data.validation_details,
         });
-        /* 后端评估通过 → 联动学习画像 */
-        const fb = deriveFeedbackFromCanvas(nodes, edges)
-        learn.submitModelFeedback(fb)
       } else {
         setEvalResult({ valid: false, score: 'N/A', suggest: `❌ 评估失败: ${resJson.message}` });
       }
@@ -561,22 +539,178 @@ function CanvasInner() {
     }
   }
 
-  const saveCurrentModel = () => {
-    // 保存到实验记录（savedModels）
-    const modelData = {
-      id: Date.now(),
-      name: `模型_${savedModels.length + 1}`,
-      nodes: nodes.map(n => ({ type: n.type, label: n.data.label })),
-      edges: edges.length,
-      savedAt: new Date().toLocaleString(),
+  const compileMvp = async () => {
+    setCompileLoading(true)
+    setCompileResult(null)
+    try {
+      let canvasId = localStorage.getItem(`vf_canvas_id:${user?.username}`)
+      if (!canvasId) {
+        canvasId = `can_${Date.now().toString(36)}`
+        localStorage.setItem(`vf_canvas_id:${user?.username}`, canvasId)
+      }
+      const payload = {
+        canvas: {
+          schema_version: 'canvas.v1',
+          canvas_id: canvasId,
+          canvas_revision: 1,
+          task_type: 'image_classification',
+          dataset_version_id: selectedDatasetVersion,
+          nodes: nodes.map(node => ({
+            id: node.id,
+            type: node.type,
+            name: node.data?.label,
+            spec_version: '1.0',
+            params: node.data?.params || {},
+            ui: { position: node.position || { x: 0, y: 0 } },
+          })),
+          edges: edges.map((edge, index) => ({
+            id: edge.id || `edge_${index}`,
+            source: edge.source,
+            target: edge.target,
+            source_handle: 'output',
+            target_handle: 'input',
+          })),
+        },
+        training: {},
+      }
+      const response = await fetch('/api/v1/canvases/compile', {
+        method: 'POST', headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${localStorage.getItem('vf_auth_token') || sessionStorage.getItem('vf_auth_token') || ''}`,
+        }, body: JSON.stringify(payload),
+      })
+      const result = await response.json()
+      if (!response.ok) throw new Error(`${result.error_code || 'COMPILE_FAILED'}：${result.message || '预编译失败'}`)
+      setCompileResult(result.data)
+      pushToast({ type: 'success', title: '预编译通过', detail: `配置摘要 ${result.data.experiment_spec.config_hash.slice(0, 20)}…`, icon: '✅' })
+    } catch (error) {
+      setCompileResult({ error: error.message })
+      pushToast({ type: 'error', title: '预编译未通过', detail: error.message, icon: '🚫', duration: 4000 })
+    } finally {
+      setCompileLoading(false)
     }
-    const newModels = [...savedModels, modelData]
-    setSavedModels(newModels)
-    localStorage.setItem('vf_savedModels', JSON.stringify(newModels))
-    setSaveStatus('success')
-    // 复用 useAutosave + 主线推进 toast
-    handleManualSave()
-    setTimeout(() => setSaveStatus(null), 2000)
+  }
+
+  const uploadDataset = async (file) => {
+    if (!file) return
+    setDatasetUploadLoading(true)
+    const token = localStorage.getItem('vf_auth_token') || sessionStorage.getItem('vf_auth_token') || ''
+    const form = new FormData()
+    form.append('name', file.name.replace(/\.zip$/i, ''))
+    form.append('source_format', 'imagenet_with_subset_dirs')
+    form.append('archive', file)
+    try {
+      const response = await fetch('/api/v1/datasets/upload', { method: 'POST', headers: { Authorization: `Bearer ${token}` }, body: form })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.detail?.message || result.detail || '上传失败')
+      const version = result.data.version
+      setSelectedDatasetVersion(version.id)
+      localStorage.setItem(`vf_dataset_version_id:${user?.username}`, version.id)
+      setCompileResult(null)
+      await refreshDatasets()
+      pushToast({ type: 'success', title: '数据集已就绪', detail: `${version.class_names.length} 类 · ${version.quality_report.image_count} 张图片`, icon: '🗂️' })
+    } catch (error) {
+      pushToast({ type: 'error', title: '数据集导入失败', detail: String(error.message || error), icon: '🚫', duration: 5000 })
+    } finally {
+      setDatasetUploadLoading(false)
+    }
+  }
+
+  const createAnnotationProject = async () => {
+    if (!selectedDataset) return
+    setAnnotationActionLoading(true)
+    try {
+      const token = localStorage.getItem('vf_auth_token') || sessionStorage.getItem('vf_auth_token') || ''
+      const response = await fetch('/api/v1/annotation-projects', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ source_version_id: selectedDataset.id, title: `${selectedDataset.datasetName} · 分类复核` }),
+      })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.detail?.message || result.detail || '标注项目创建失败')
+      await refreshAnnotationProjects()
+      window.open(result.data.label_studio_url, '_blank', 'noopener,noreferrer')
+      pushToast({ type: 'success', title: '标注项目已创建', detail: '已在新窗口打开 Label Studio', icon: '🏷️' })
+    } catch (error) {
+      pushToast({ type: 'error', title: '无法创建标注项目', detail: String(error.message || error), icon: '🚫', duration: 5000 })
+    } finally {
+      setAnnotationActionLoading(false)
+    }
+  }
+
+  const syncAnnotationProject = async (project) => {
+    setAnnotationActionLoading(true)
+    try {
+      const token = localStorage.getItem('vf_auth_token') || sessionStorage.getItem('vf_auth_token') || ''
+      const response = await fetch(`/api/v1/annotation-projects/${project.id}/sync`, {
+        method: 'POST', headers: { Authorization: `Bearer ${token}` },
+      })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.detail?.message || result.detail || '标注同步失败')
+      const version = result.data.version
+      await Promise.all([refreshDatasets(), refreshAnnotationProjects()])
+      setSelectedDatasetVersion(version.id)
+      localStorage.setItem(`vf_dataset_version_id:${user?.username}`, version.id)
+      setCompileResult(null)
+      pushToast({
+        type: 'success',
+        title: result.data.created === false ? '标注内容没有变化' : '标注已生成新版本',
+        detail: result.data.created === false ? `继续使用数据集 v${version.version_number}` : `数据集 v${version.version_number} 已可用于训练`,
+        icon: '✅',
+      })
+    } catch (error) {
+      pushToast({ type: 'error', title: '标注同步失败', detail: String(error.message || error), icon: '🚫', duration: 5000 })
+    } finally {
+      setAnnotationActionLoading(false)
+    }
+  }
+
+  const startTraining = async () => {
+    if (!compileResult?.normalized_canvas) return
+    setTrainingActionLoading(true)
+    try {
+      const token = localStorage.getItem('vf_auth_token') || sessionStorage.getItem('vf_auth_token') || ''
+      const response = await fetch('/api/v1/experiments', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ title: '图像分类 MVP 实验', canvas: compileResult.normalized_canvas, training: compileResult.experiment_spec.training }),
+      })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.detail?.message || result.detail || '训练任务创建失败')
+      const experiment = { id: result.data.experiment_id, state: result.data.state, progress: 0 }
+      setActiveExperiment(experiment)
+      localStorage.setItem(`vf_active_experiment_id:${user?.username}`, experiment.id)
+      pushToast({ type: 'success', title: '训练任务已入队', detail: experiment.id, icon: '🚀' })
+    } catch (error) {
+      pushToast({ type: 'error', title: '无法启动训练', detail: String(error.message || error), icon: '🚫' })
+    } finally {
+      setTrainingActionLoading(false)
+    }
+  }
+
+  const cancelTraining = async () => {
+    if (!activeExperiment?.id) return
+    setTrainingActionLoading(true)
+    const token = localStorage.getItem('vf_auth_token') || sessionStorage.getItem('vf_auth_token') || ''
+    try {
+      const response = await fetch(`/api/v1/experiments/${activeExperiment.id}/cancel`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.detail || '取消失败')
+      setActiveExperiment(result.data)
+    } catch (error) {
+      pushToast({ type: 'error', title: '取消失败', detail: String(error.message || error), icon: '🚫' })
+    } finally {
+      setTrainingActionLoading(false)
+    }
+  }
+
+  const saveCurrentModel = async () => {
+    if (!nodes.length) return
+    if (await saveNamed()) {
+      setSaveStatus('success')
+      pushToast({ type: 'success', title: '画布已保存到账号', detail: '已保留节点参数、位置与连线，可在画布列表继续编辑。' })
+      setTimeout(() => setSaveStatus(null), 2000)
+    }
   }
 
   /* 🤖 AI 导师点评：调用后端真实评估 API，获取 LLM 生成的自然语言反馈 */
@@ -587,11 +721,12 @@ function CanvasInner() {
     }
     setAiReviewLoading(true)
     try {
-      const urlParams = new URLSearchParams(window.location.search)
+      const urlParams = new URLSearchParams(location.search)
       const sessionFromUrl = urlParams.get('session') || ''
       const payload = {
-        session_id: sessionFromUrl || localStorage.getItem('vf_session_id') || 'canvas_' + Date.now().toString(36),
+        session_id: sessionFromUrl || localStorage.getItem(accountStorageKey('vf_session_id', user?.username)) || 'canvas_' + Date.now().toString(36),
         user_intent: "请点评当前画板配置",
+        experiment_id: activeExperiment?.id || localStorage.getItem(`vf_active_experiment_id:${user?.username}`) || null,
         sandbox_config: {
           nodes: nodes.map(n => ({
             id: n.id,
@@ -604,7 +739,7 @@ function CanvasInner() {
       }
       const response = await fetch('/api/v1/agent/evaluate', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify(payload)
       })
       const resJson = await response.json()
@@ -628,48 +763,45 @@ function CanvasInner() {
     }
   }
 
-  /* 不依赖后端，直接基于画布推导 → 联动画像（"用模型工坊评价学习效果"） */
-  const syncFeedbackNow = () => {
-    const fb = deriveFeedbackFromCanvas(nodes, edges)
-    learn.submitModelFeedback(fb)
-    setSaveStatus('feedback')
+  /* 当前画布只作为实践证据，由服务端 Evaluator 结合其他证据更新画像。 */
+  const syncFeedbackNow = async () => {
+    const sessionId = new URLSearchParams(location.search).get('session') || localStorage.getItem(accountStorageKey('vf_session_id', user?.username))
+    const token = localStorage.getItem('vf_auth_token') || sessionStorage.getItem('vf_auth_token') || ''
+    if (!sessionId || !token) {
+      pushToast({ type: 'warning', title: '无法更新画像', detail: '请先登录并进入一个学习会话。', icon: '⚠️' })
+      return
+    }
+    setSaveStatus('feedback-loading')
+    try {
+      const response = await fetch(`/api/learner-profile/${encodeURIComponent(sessionId)}/evaluate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ answers: [] }),
+      })
+      const result = await response.json().catch(() => ({}))
+      if (!response.ok) throw new Error(result.detail || '画像更新失败')
+      learn.replaceLearnerPortrait?.(result.profile)
+      setSaveStatus('feedback')
+      pushToast({ type: 'success', title: 'Evaluator 已更新画像', detail: result.profile.aiReview?.next || '已结合当前画布证据重新判断。', icon: '📈', duration: 4000 })
+    } catch (error) {
+      setSaveStatus(null)
+      pushToast({ type: 'error', title: '画像更新失败', detail: String(error.message || error), icon: '🚫' })
+      return
+    }
     setTimeout(() => setSaveStatus(null), 2200)
   }
 
   const navigate = useNavigate()
-  const loadPresetModel = (model) => {
-    localStorage.setItem('vf_pendingModel', JSON.stringify({
-      type: model.type, name: model.name, accuracy: model.accuracy
-    }))
-    navigate('/canvas')
-  }
-
-  useEffect(() => {
-    if (activeTab === 'workshop') {
-      const pending = localStorage.getItem('vf_pendingModel')
-      if (pending) {
-        try {
-          const model = JSON.parse(pending)
-          localStorage.removeItem('vf_pendingModel')
-          setNodes([{ id: `preset-${Date.now()}`, type: model.type, data: { label: model.name }, position: { x: 200, y: 150 } }])
-          setEdges([])
-          setEvalResult({ valid: true, score: model.accuracy + '%', suggest: '✅ 模型已从模型库加载，可继续编辑' })
-        } catch (_) { /* ignore */ }
-      }
-    }
-  }, [activeTab])
-
   const loadSavedModel = (model) => {
     pushHistory()
-    setNodes(model.nodes.map((n, i) => ({
-      id: `load-${Date.now()}-${i}`,
-      type: n.type,
-      data: { label: n.label },
-      position: { x: 100 + i * 180, y: 140 + (i % 2) * 80 },
-    })))
-    setEdges([])
+    setCompileResult(null)
+    setActiveTemplate(null)
+    setNodes(model.nodes)
+    setEdges(model.edges)
+    setSelectedDatasetVersion(model.datasetVersion || 'dsv_builtin_cifar10')
     setEvalResult(null)
-    pushToast({ type: 'info', title: '已加载实验', detail: model.name, icon: '📦', duration: 1500 })
+    navigate('/canvas')
+    pushToast({ type: 'info', title: '已加载画布', detail: model.name, icon: '📦', duration: 1500 })
   }
 
   /** 节点更新（来自 Drawer） */
@@ -687,11 +819,7 @@ function CanvasInner() {
     pushToast({ type: 'info', title: '节点已删除', icon: '🗑', duration: 1500 })
   }, [setNodes, setEdges, pushHistory, pushToast])
 
-  const deleteSavedModel = (id) => {
-    const newModels = savedModels.filter(m => m.id !== id)
-    setSavedModels(newModels)
-    localStorage.setItem('vf_savedModels', JSON.stringify(newModels))
-  }
+  const deleteSavedModel = async (id) => { await removeSaved(id) }
 
   const nodeTypeDist = useMemo(() => {
     const categories = ['BACKBONE', 'ADAPTER', 'NECK', 'HEAD', 'PROCESSING']
@@ -750,10 +878,10 @@ function CanvasInner() {
 
     return (
       <div style={{ background: '#fff', borderRadius: 12, padding: '14px 10px', overflowY: 'auto', boxShadow: '0 1px 3px rgba(0,0,0,0.05)' }}>
-        <h3 style={{ fontSize: 13, fontWeight: 700, color: '#1e293b', marginBottom: 6, padding: '0 6px' }}>📦 算子库（对齐白名单）</h3>
+        <h3 style={{ fontSize: 13, fontWeight: 700, color: '#1e293b', marginBottom: 6, padding: '0 6px' }}>📦 算子库</h3>
         <div style={{ fontSize: 10, color: '#94a3b8', marginBottom: 10, padding: '0 6px' }}>按住拖拽到画布 · 点击也可添加</div>
 
-        {Object.entries(CATALOG_NODES).map(([category, nodeNames]) => {
+        {Object.entries(catalogNodes).map(([category, nodeNames]) => {
           const style = CATEGORY_STYLE[category]
           const isOpen = openGroups.includes(category)
           return (
@@ -794,11 +922,11 @@ function CanvasInner() {
 
         <h3 style={{ fontSize: 13, fontWeight: 700, color: '#1e293b', marginBottom: 10, padding: '0 6px' }}>📌 模板</h3>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-          <button onClick={loadExample} style={{
+          <button onClick={() => setTemplateDrawerOpen(true)} style={{
             width: '100%', padding: '10px', borderRadius: 10, border: 'none',
             background: '#f0fdf4', color: '#10b981', fontSize: 12, fontWeight: 600,
             cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6,
-          }}>📌 加载示例模型</button>
+          }}>📚 选择示例模型</button>
           <button onClick={clearCanvas} style={{
             width: '100%', padding: '10px', borderRadius: 10, border: 'none',
             background: '#fef2f2', color: '#ef4444', fontSize: 12, fontWeight: 600,
@@ -808,6 +936,13 @@ function CanvasInner() {
       </div>
     )
   }
+
+  const mvpReadiness = analyzeMvpReadiness(nodes)
+  const uploadedVersions = datasets.flatMap(dataset => (dataset.versions || [])
+    .filter(version => version.status === 'READY' && version.task_type === 'image_classification')
+    .map(version => ({ ...version, datasetName: dataset.name })))
+  const selectedDataset = uploadedVersions.find(version => version.id === selectedDatasetVersion)
+  const selectedAnnotationProject = annotationProjects.find(project => project.source_version_id === selectedDatasetVersion)
 
   const RightPanel = () => (
     <div style={{ background: '#fff', borderRadius: 12, padding: '14px 12px', overflowY: 'auto', boxShadow: '0 1px 3px rgba(0,0,0,0.05)' }}>
@@ -837,6 +972,78 @@ function CanvasInner() {
       </button>
 
       <h3 style={{ fontSize: 13, fontWeight: 700, color: '#1e293b', marginBottom: 10 }}>⚙️ 操作</h3>
+      {activeTemplate && <div style={{ marginBottom: 10, padding: 10, borderRadius: 10, background: '#f5f3ff', border: '1px solid #ddd6fe' }}>
+        <div style={{ fontSize: 11, fontWeight: 700, color: '#5b21b6', marginBottom: 4 }}>📚 {activeTemplate.name}</div>
+        <div style={{ fontSize: 10, color: '#6b7280', lineHeight: 1.55, marginBottom: 5 }}>{activeTemplate.goal}</div>
+        <div style={{ fontSize: 9, color: '#7c3aed', marginBottom: activeTemplate.checkpoints.length ? 5 : 0 }}>{activeTemplate.task} · {activeTemplate.level}</div>
+        {activeTemplate.checkpoints.map((item, index) => <div key={item} style={{ fontSize: 9, lineHeight: 1.5, color: '#475569' }}>{index + 1}. {item}</div>)}
+      </div>}
+      <div style={{ marginBottom: 10, padding: 10, borderRadius: 10, background: '#f8fafc', border: '1px solid #e2e8f0' }}>
+        <div style={{ fontSize: 11, fontWeight: 700, color: '#334155', marginBottom: 6 }}>🗂️ 训练数据集</div>
+        <select value={selectedDatasetVersion} onChange={(event) => {
+          setSelectedDatasetVersion(event.target.value)
+          localStorage.setItem(`vf_dataset_version_id:${user?.username}`, event.target.value)
+          setCompileResult(null)
+        }} style={{ width: '100%', padding: '6px', border: '1px solid #cbd5e1', borderRadius: 6, fontSize: 10, background: '#fff', marginBottom: 6 }}>
+          <option value="dsv_builtin_cifar10">内置 CIFAR-10 演示集</option>
+          {uploadedVersions.map(version => <option key={version.id} value={version.id}>{version.datasetName} · v{version.version_number}</option>)}
+        </select>
+        <label style={{ display: 'block', padding: '6px', borderRadius: 6, textAlign: 'center', background: '#e0f2fe', color: '#0369a1', fontSize: 10, cursor: datasetUploadLoading ? 'wait' : 'pointer' }}>
+          {datasetUploadLoading ? '正在安全检查与转换…' : '上传 ImageFolder ZIP'}
+          <input type="file" accept=".zip,application/zip" disabled={datasetUploadLoading} onChange={event => uploadDataset(event.target.files?.[0])} style={{ display: 'none' }} />
+        </label>
+        {selectedDataset && <div style={{ marginTop: 6, fontSize: 9, color: '#64748b', lineHeight: 1.5 }}>
+          {selectedDataset.class_names.length} 类 · {selectedDataset.quality_report?.image_count || 0} 张 · {Object.entries(selectedDataset.subset_stats || {}).map(([key, value]) => `${key}:${value}`).join(' / ')}
+        </div>}
+        {selectedDataset && <div style={{ display: 'flex', gap: 5, marginTop: 7 }}>
+          {selectedAnnotationProject ? <>
+            <button onClick={() => window.open(selectedAnnotationProject.label_studio_url, '_blank', 'noopener,noreferrer')} style={{ flex: 1, padding: 6, borderRadius: 6, border: '1px solid #c4b5fd', background: '#f5f3ff', color: '#6d28d9', fontSize: 9, cursor: 'pointer' }}>继续标注</button>
+            <button onClick={() => syncAnnotationProject(selectedAnnotationProject)} disabled={annotationActionLoading} style={{ flex: 1, padding: 6, borderRadius: 6, border: 'none', background: annotationActionLoading ? '#cbd5e1' : '#7c3aed', color: '#fff', fontSize: 9, cursor: annotationActionLoading ? 'wait' : 'pointer' }}>{annotationActionLoading ? '处理中…' : '同步为新版本'}</button>
+          </> : <button onClick={createAnnotationProject} disabled={annotationActionLoading} style={{ width: '100%', padding: 6, borderRadius: 6, border: '1px solid #c4b5fd', background: '#f5f3ff', color: '#6d28d9', fontSize: 9, cursor: annotationActionLoading ? 'wait' : 'pointer' }}>{annotationActionLoading ? '正在创建…' : '🏷️ 送到 Label Studio 标注'}</button>}
+        </div>}
+      </div>
+      <button onClick={compileMvp} disabled={!mvpReadiness.ready || compileLoading} style={{
+        width: '100%', padding: '9px 6px', borderRadius: 10, border: 'none', marginBottom: 8,
+        background: mvpReadiness.ready && !compileLoading ? '#0f766e' : '#cbd5e1', color: '#fff',
+        fontSize: 12, fontWeight: 700, cursor: mvpReadiness.ready && !compileLoading ? 'pointer' : 'not-allowed',
+      }}>{compileLoading ? '⏳ 正在预编译…' : '⚙️ 生成执行配置'}</button>
+      {compileResult && !compileResult.error && (
+        <div style={{ marginBottom: 10, padding: 9, borderRadius: 8, background: '#ecfdf5', color: '#065f46', fontSize: 10, lineHeight: 1.5 }}>
+          <strong>ExperimentSpec v1 已生成</strong><br />
+          配置摘要：{compileResult.experiment_spec.config_hash.slice(0, 22)}…<br />
+          可训练参数：{compileResult.estimated.trainable_parameters.toLocaleString()}
+        </div>
+      )}
+      {compileResult?.generated_project && (
+        <button onClick={() => setCodeExportOpen(true)} style={{
+          width: '100%', padding: '9px 6px', borderRadius: 10, border: '1px solid #93c5fd', marginBottom: 8,
+          background: '#eff6ff', color: '#1d4ed8', fontSize: 12, fontWeight: 700, cursor: 'pointer',
+        }}>🧑‍💻 查看 / 导出 PyTorch 工程</button>
+      )}
+      {compileResult && !compileResult.error && !activeExperiment && (
+        <button onClick={startTraining} disabled={trainingActionLoading} style={{
+          width: '100%', padding: '9px 6px', borderRadius: 10, border: 'none', marginBottom: 10,
+          background: '#7c3aed', color: '#fff', fontSize: 12, fontWeight: 700,
+          cursor: trainingActionLoading ? 'wait' : 'pointer',
+        }}>{trainingActionLoading ? '正在创建任务…' : '🚀 启动真实训练'}</button>
+      )}
+      {activeExperiment && (
+        <div style={{ marginBottom: 10, padding: 10, borderRadius: 8, background: '#f5f3ff', color: '#5b21b6', fontSize: 10, lineHeight: 1.6 }}>
+          <strong>训练状态：{activeExperiment.state}</strong>
+          <div style={{ height: 5, margin: '6px 0', borderRadius: 99, background: '#ddd6fe', overflow: 'hidden' }}>
+            <div style={{ width: `${activeExperiment.progress || 0}%`, height: '100%', background: '#7c3aed', transition: 'width .3s' }} />
+          </div>
+          进度：{Math.round(activeExperiment.progress || 0)}%
+          {activeExperiment.metrics?.best_validation_accuracy != null && <><br />最佳验证准确率：{(activeExperiment.metrics.best_validation_accuracy * 100).toFixed(1)}%</>}
+          {activeExperiment.error && <><br /><span style={{ color: '#b91c1c' }}>{activeExperiment.error.code}：{activeExperiment.error.message}</span></>}
+          {!['COMPLETED', 'FAILED', 'CANCELLED'].includes(activeExperiment.state) && (
+            <button onClick={cancelTraining} disabled={trainingActionLoading} style={{ display: 'block', marginTop: 7, padding: '4px 8px', border: '1px solid #fca5a5', borderRadius: 6, background: '#fff', color: '#dc2626', cursor: 'pointer', fontSize: 10 }}>取消训练</button>
+          )}
+          {['COMPLETED', 'FAILED', 'CANCELLED'].includes(activeExperiment.state) && (
+            <button onClick={() => setActiveExperiment(null)} style={{ display: 'block', marginTop: 7, padding: '4px 8px', border: '1px solid #c4b5fd', borderRadius: 6, background: '#fff', color: '#6d28d9', cursor: 'pointer', fontSize: 10 }}>开始新实验</button>
+          )}
+        </div>
+      )}
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginBottom: 8 }}>
         <button onClick={evaluateModel} style={{
           padding: '10px 6px', borderRadius: 10, border: 'none', background: '#eff6ff', color: '#3b82f6',
@@ -845,7 +1052,7 @@ function CanvasInner() {
         <button onClick={saveCurrentModel} style={{
           padding: '10px 6px', borderRadius: 10, border: 'none', background: '#f0fdf4', color: '#10b981',
           fontSize: 12, fontWeight: 600, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 4,
-        }}>💾 保存模型</button>
+        }}>💾 保存画布</button>
       </div>
       <button onClick={syncFeedbackNow} style={{
         width: '100%', padding: '9px 6px', borderRadius: 10, border: 'none',
@@ -1027,6 +1234,7 @@ function CanvasInner() {
 
     return (
       <div style={{ display: 'grid', gridTemplateColumns: '220px 1fr 260px', gap: 14, height: 'calc(100vh - 96px)' }} ref={containerRef} tabIndex={-1}>
+
         <LeftPanel />
         <div style={{ display: 'flex', flexDirection: 'column', minWidth: 0, minHeight: 0 }}>
           <CanvasTopBar
@@ -1100,6 +1308,11 @@ function CanvasInner() {
           nodeType={sourceNodeType}
           onClose={() => setSourceDrawerOpen(false)}
         />
+        <CodeExportDrawer
+          open={codeExportOpen}
+          project={compileResult?.generated_project}
+          onClose={() => setCodeExportOpen(false)}
+        />
 
         {/* 全局 Toast 栈 */}
         <ToastStack toasts={toasts} onClose={removeToast} />
@@ -1112,14 +1325,38 @@ function CanvasInner() {
   const RecordTab = () => (
     <div style={{ overflowY: 'auto', height: 'calc(100vh - 96px)', paddingRight: 4 }}>
       <div style={{ marginBottom: 24 }}>
-        <h3 style={{ fontSize: 16, fontWeight: 700, color: '#1e293b', marginBottom: 14 }}>📓 我的实验记录</h3>
+        <h3 style={{ fontSize: 16, fontWeight: 700, color: '#1e293b', marginBottom: 14 }}>🧪 真实训练记录</h3>
+        {trackedExperiments.length === 0 ? (
+          <div style={{ background: '#fff', borderRadius: 12, padding: 30, textAlign: 'center', color: '#94a3b8' }}>尚无真实训练任务</div>
+        ) : (
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: 14 }}>
+            {trackedExperiments.map(experiment => (
+              <div key={experiment.id} style={{ background: '#fff', borderRadius: 12, padding: '16px 14px', border: '1px solid #e2e8f0' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, marginBottom: 8 }}>
+                  <strong style={{ fontSize: 14, color: '#1e293b' }}>{experiment.title}</strong>
+                  <span style={{ fontSize: 10, color: experiment.state === 'COMPLETED' ? '#047857' : '#6d28d9' }}>{experiment.state}</span>
+                </div>
+                <div style={{ fontSize: 11, color: '#64748b', lineHeight: 1.7 }}>
+                  配置：{experiment.config_hash.slice(0, 18)}…<br />
+                  进度：{Math.round(experiment.progress || 0)}%
+                  {experiment.metrics?.best_validation_accuracy != null && <><br />最佳验证准确率：{(experiment.metrics.best_validation_accuracy * 100).toFixed(2)}%</>}
+                  {experiment.metrics?.duration_seconds != null && <><br />训练时长：{experiment.metrics.duration_seconds}s</>}
+                </div>
+                {experiment.mlflow_url && <a href={experiment.mlflow_url} target="_blank" rel="noreferrer" style={{ display: 'inline-block', marginTop: 10, fontSize: 11, color: '#2563eb' }}>在 MLflow 中查看 →</a>}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+      <div style={{ marginBottom: 24 }}>
+        <h3 style={{ fontSize: 16, fontWeight: 700, color: '#1e293b', marginBottom: 14 }}>📓 我的画布</h3>
         {savedModels.length === 0 ? (
           <div style={{
             background: '#fff', borderRadius: 12, padding: 48, textAlign: 'center', color: '#94a3b8',
             boxShadow: '0 1px 3px rgba(0,0,0,0.05)',
           }}>
             <span style={{ fontSize: 40 }}>📭</span>
-            <div style={{ marginTop: 8, fontSize: 13 }}>暂无实验记录，去「模型工坊」保存你的第一个模型吧</div>
+            <div style={{ marginTop: 8, fontSize: 13 }}>暂无已保存画布，去「模型工坊」保存你的第一个画布吧</div>
           </div>
         ) : (
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: 14 }}>
@@ -1136,7 +1373,7 @@ function CanvasInner() {
                   }}>删除</button>
                 </div>
                 <div style={{ fontSize: 12, color: '#64748b', marginBottom: 4 }}>
-                  节点: {model.nodes.length} | 连接: {model.edges}
+                  节点: {model.nodes.length} | 连接: {model.edges.length}
                 </div>
                 <div style={{ fontSize: 11, color: '#94a3b8', marginBottom: 12 }}>保存于 {model.savedAt}</div>
                 <button onClick={() => loadSavedModel(model)} style={{
@@ -1149,39 +1386,10 @@ function CanvasInner() {
         )}
       </div>
 
-      <div>
-        <h3 style={{ fontSize: 16, fontWeight: 700, color: '#1e293b', marginBottom: 14 }}>📦 参考模板</h3>
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: 14 }}>
-          {presetModels.map(model => (
-            <div key={model.id} style={{
-              background: '#fff', borderRadius: 12, padding: '16px 14px',
-              boxShadow: '0 1px 3px rgba(0,0,0,0.05)', border: '1px solid #f1f5f9',
-            }}>
-              <div style={{
-                display: 'inline-flex', padding: '3px 10px', borderRadius: 20, fontSize: 11, fontWeight: 600,
-                marginBottom: 10,
-                background: nodeColors[model.type]?.bg || '#f1f5f9',
-                color: nodeColors[model.type]?.border || '#64748b',
-              }}>
-                {nodeColors[model.type]?.icon} {nodeColors[model.type]?.label}
-              </div>
-              <div style={{ fontSize: 15, fontWeight: 600, color: '#1e293b', marginBottom: 6 }}>{model.name}</div>
-              <p style={{ fontSize: 12, color: '#64748b', marginBottom: 6, lineHeight: 1.5 }}>{model.description}</p>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-                <span style={{ fontSize: 11, color: '#94a3b8' }}>💾 {model.size}</span>
-                <span style={{ fontSize: 12, color: '#10b981', fontWeight: 700 }}>🎯 {model.accuracy}%</span>
-              </div>
-              <button onClick={() => loadPresetModel(model)} style={{
-                width: '100%', padding: '10px', borderRadius: 10, border: 'none',
-                background: '#3b82f6', color: '#fff', fontSize: 12, fontWeight: 600,
-                cursor: 'pointer', transition: 'all 0.2s',
-              }}>🧱 在工坊中打开 →</button>
-            </div>
-          ))}
-        </div>
-      </div>
+      <div><button onClick={() => { navigate('/canvas'); setTemplateDrawerOpen(true) }}>打开教学模板库</button></div>
     </div>
   )
+
 
   const EvaluateTab = () => (
     <div style={{
@@ -1192,9 +1400,9 @@ function CanvasInner() {
       {/* 上半部分：精度对比 + 性能指标  → 撑满剩余空间 */}
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, flex: 1, minHeight: 0 }}>
         <div style={{ background: '#fff', borderRadius: 12, padding: '16px 18px', boxShadow: '0 1px 3px rgba(0,0,0,0.05)', display: 'flex', flexDirection: 'column', minHeight: 0 }}>
-          <h3 style={{ fontSize: 15, fontWeight: 700, color: '#1e293b', marginBottom: 10, flexShrink: 0 }}>📊 模型精度对比</h3>
+          <h3 style={{ fontSize: 15, fontWeight: 700, color: '#1e293b', marginBottom: 10, flexShrink: 0 }}>📊 真实验证精度对比</h3>
           <div style={{ flex: 1, minHeight: 0 }}>
-            <ResponsiveContainer width="100%" height="100%">
+            {compareData.length === 0 ? <div style={{ height: '100%', display: 'grid', placeItems: 'center', color: '#94a3b8', fontSize: 12 }}>完成真实训练实验后显示</div> : <ResponsiveContainer width="100%" height="100%">
               <BarChart data={compareData} margin={{ top: 6, right: 6, left: -10, bottom: 0 }}>
                 <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
                 <XAxis dataKey="name" fontSize={11} tick={{ fill: '#64748b' }} />
@@ -1206,7 +1414,7 @@ function CanvasInner() {
                   ))}
                 </Bar>
               </BarChart>
-            </ResponsiveContainer>
+            </ResponsiveContainer>}
           </div>
         </div>
 
@@ -1221,8 +1429,8 @@ function CanvasInner() {
                 <div style={{ fontWeight: 600, fontSize: 13, color: '#1e293b', marginBottom: 4 }}>{model.name}</div>
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 6, fontSize: 12, color: '#64748b' }}>
                   <div>🎯 <span style={{ fontWeight: 600, color: '#3b82f6' }}>{model.精度}%</span></div>
-                  <div>⚡ <span style={{ fontWeight: 600, color: '#10b981' }}>{model.速度}FPS</span></div>
-                  <div>💾 <span style={{ fontWeight: 600, color: '#8b5cf6' }}>{model.内存}MB</span></div>
+                  <div>⏱ <span style={{ fontWeight: 600, color: '#10b981' }}>{model.训练时长}s</span></div>
+                  <div>📉 <span style={{ fontWeight: 600, color: '#8b5cf6' }}>{Number(model.训练损失).toFixed(3)}</span></div>
                 </div>
               </div>
             ))}
@@ -1265,6 +1473,12 @@ function CanvasInner() {
 
   return (
     <div style={{ position: 'relative' }}>
+      {!canvasReady && <div style={{ position: 'fixed', inset: 0, zIndex: 2000, background: 'rgba(255,255,255,.95)', display: 'grid', placeContent: 'center', gap: 16 }}>
+        <p>{canvasSaveError || '正在恢复账号画布…'}</p>
+        {canvasSaveError && <button onClick={() => window.location.reload()}>重新加载</button>}
+      </div>}
+      {canvasReady && canvasSaveError && <div role="alert" style={{ padding: 12, background: '#fff7ed', color: '#9a3412' }}>{canvasSaveError} <button onClick={() => saveNow('manual')}>重试保存</button> <button onClick={downloadBackup}>下载本机副本</button> <button onClick={() => window.location.reload()}>加载云端画布</button></div>}
+
       <TabNav />
       {activeTab === 'workshop' && <BuildTab />}
       {activeTab === 'record' && <RecordTab />}

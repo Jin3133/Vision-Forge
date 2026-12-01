@@ -64,7 +64,7 @@ export default function Login() {
     }
   }
 
-  const doLogin = async (uname, pwd) => {
+  const doLogin = async (uname, pwd, rememberOverride = rememberMe) => {
     setLoading(true)
     /* 输入框抖动动画 */
     const card = document.getElementById('vf-login-card')
@@ -73,7 +73,7 @@ export default function Login() {
       void card.offsetWidth
       card.style.animation = ''
     }
-    const resp = await login({ username: uname, password: pwd, rememberMe })
+    const resp = await login({ username: uname, password: pwd, rememberMe: rememberOverride })
     if (resp.ok) {
       const isNewUser = !!resp.data?.isNewUser
       showToast(
@@ -112,7 +112,7 @@ export default function Login() {
     setPassword('123456')
     setRememberMe(true)
     setErrors({})
-    doLogin('demo_user', '123456')
+    doLogin('demo_user', '123456', true)
   }
 
   return (

@@ -4,7 +4,7 @@
  */
 
 const getAuthHeaders = () => {
-  const token = localStorage.getItem('mock_token') || sessionStorage.getItem('mock_token') || ''
+  const token = localStorage.getItem('vf_auth_token') || sessionStorage.getItem('vf_auth_token') || ''
   return {
     'Content-Type': 'application/json',
     'Authorization': `Bearer ${token}`,
@@ -61,11 +61,11 @@ export const addUser = async ({ username, password, name, role, className = '' }
 }
 
 /** 修改用户角色 */
-export const updateUserRole = async (username, role) => {
+export const updateUserRole = async (userId, role) => {
   const res = await fetch('/api/users/update-role', {
     method: 'POST',
     headers: getAuthHeaders(),
-    body: JSON.stringify({ username, role }),
+    body: JSON.stringify({ user_id: userId, new_role: role }),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({}))
@@ -75,11 +75,11 @@ export const updateUserRole = async (username, role) => {
 }
 
 /** 删除用户 */
-export const deleteUser = async (username) => {
+export const deleteUser = async (userId) => {
   const res = await fetch('/api/users/delete', {
     method: 'POST',
     headers: getAuthHeaders(),
-    body: JSON.stringify({ username }),
+    body: JSON.stringify({ user_id: userId }),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({}))
@@ -89,11 +89,11 @@ export const deleteUser = async (username) => {
 }
 
 /** 重置用户密码 */
-export const resetUserPassword = async (username) => {
+export const resetUserPassword = async (userId) => {
   const res = await fetch('/api/users/reset-password', {
     method: 'POST',
     headers: getAuthHeaders(),
-    body: JSON.stringify({ username }),
+    body: JSON.stringify({ user_id: userId }),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({}))

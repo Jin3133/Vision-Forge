@@ -8,8 +8,8 @@ import { useLearn } from '../LearnContext.jsx'
 /**
  * Welcome 页 —— 一屏搞定三件事：
  *   ① 介绍 4 智能体 + 学习流程
- *   ② 让用户选择学习目标（合并原 Onboarding 能力）
- *   ③ 点「开始学习」→ 进入首页
+ *   ② 让用户用自然语言描述一个真实视觉情景
+ *   ③ 将情景交给首页继续澄清和教学
  *
  * 路由策略：
  *   - 未登录 → /login
@@ -25,7 +25,7 @@ const AGENTS = [
     icon: '🧭',
     color: '#3b82f6',
     bg: 'linear-gradient(135deg, #dbeafe 0%, #bfdbfe 100%)',
-    desc: '拆解目标 · 编排路径 · 调度协同',
+    desc: '理解情景 · 澄清需求 · 选择下一步',
   },
   {
     key: 'tutor',
@@ -34,7 +34,7 @@ const AGENTS = [
     icon: '📖',
     color: '#8b5cf6',
     bg: 'linear-gradient(135deg, #ede9fe 0%, #ddd6fe 100%)',
-    desc: '原理解读 · 源码伴读 · 案例对照',
+    desc: '因材施教 · 概念解释 · 案例对照',
   },
   {
     key: 'generator',
@@ -43,7 +43,7 @@ const AGENTS = [
     icon: '✨',
     color: '#ec4899',
     bg: 'linear-gradient(135deg, #fce7f3 0%, #fbcfe8 100%)',
-    desc: '资料生成 · 练习出题 · 图表可视化',
+    desc: '按需生成 · 图像案例 · 学习材料',
   },
   {
     key: 'evaluator',
@@ -52,25 +52,22 @@ const AGENTS = [
     icon: '📊',
     color: '#10b981',
     bg: 'linear-gradient(135deg, #d1fae5 0%, #a7f3d0 100%)',
-    desc: '掌握度评估 · 薄弱识别 · 节奏建议',
+    desc: '记录证据 · 保守判断 · 阶段小结',
   },
 ]
 
 const FLOW_STEPS = [
-  { idx: '01', icon: '🎯', title: '选目标', desc: '告诉 AI 你想学什么', color: '#3b82f6' },
-  { idx: '02', icon: '🧭', title: '拆任务', desc: 'Architect 编排 5 阶段', color: '#8b5cf6' },
-  { idx: '03', icon: '📖', title: '学原理', desc: 'Tutor 陪读代码', color: '#ec4899' },
-  { idx: '04', icon: '🛠️', title: '搭模型', desc: 'Generator 出题 + 工坊', color: '#f59e0b' },
-  { idx: '05', icon: '📊', title: '看评估', desc: 'Evaluator 反馈掌握度', color: '#10b981' },
+  { idx: '01', icon: '💡', title: '说场景', desc: '描述你想让计算机看懂什么', color: '#3b82f6' },
+  { idx: '02', icon: '🧭', title: '理需求', desc: '一次只澄清一个关键问题', color: '#8b5cf6' },
+  { idx: '03', icon: '📖', title: '懂概念', desc: '结合你的基础讲清楚为什么', color: '#ec4899' },
+  { idx: '04', icon: '🧪', title: '按需实践', desc: '需要时再进入资源、画布或实验', color: '#10b981' },
 ]
 
-/* 学习目标选项（合并原 Onboarding 能力） */
-const GOAL_OPTIONS = [
-  { key: 'sam微调', icon: '🎯', title: '学会 SAM', color: '#3b82f6', bg: '#eff6ff' },
-  { key: '农业遥感', icon: '🌾', title: '农业遥感', color: '#10b981', bg: '#f0fdf4' },
-  { key: '医学分割', icon: '🩺', title: '医学分割', color: '#ef4444', bg: '#fef2f2' },
-  { key: '目标检测', icon: '🚗', title: '目标检测', color: '#f59e0b', bg: '#fffbeb' },
-  { key: '自定义目标', icon: '✨', title: '自定义', color: '#8b5cf6', bg: '#faf5ff' },
+const SCENE_STARTERS = [
+  { icon: '🍎', title: '判断水果是否坏了', prompt: '我想通过照片判断水果是不是坏了。', color: '#ef4444', bg: '#fef2f2' },
+  { icon: '🦺', title: '发现未戴安全帽的人', prompt: '我想从施工现场的画面里找出没有戴安全帽的人。', color: '#f59e0b', bg: '#fffbeb' },
+  { icon: '🌿', title: '找出叶片病斑', prompt: '我想从叶片照片中找出病斑的具体区域。', color: '#10b981', bg: '#f0fdf4' },
+  { icon: '🚗', title: '统计停车场车辆', prompt: '我想统计停车场画面里有多少辆车，并知道它们的位置。', color: '#3b82f6', bg: '#eff6ff' },
 ]
 
 export default function Welcome() {
@@ -82,9 +79,7 @@ export default function Welcome() {
   const [enterLoading, setEnterLoading] = useState(false)
   const [activeAgent, setActiveAgent] = useState(0)
 
-  /* 目标选择状态 */
-  const [selectedGoal, setSelectedGoal] = useState(learn.goal || '')
-  const [customGoal, setCustomGoal] = useState(learn.customGoal || '')
+  const [scene, setScene] = useState(learn.customGoal || '')
 
   /* 守卫逻辑：
    *   1. 未登录 → 跳登录
@@ -94,9 +89,7 @@ export default function Welcome() {
   useEffect(() => {
     if (!initialized) return
     if (!isAuthenticated) {
-      if (typeof window !== 'undefined' && localStorage.getItem('isLoggedIn') !== 'true') {
-        navigate('/login', { replace: true })
-      }
+      navigate('/login', { replace: true })
       return
     }
     const seen = (() => {
@@ -128,20 +121,24 @@ export default function Welcome() {
     navigate('/login', { replace: true })
   }
 
-  const canSubmit = selectedGoal && (selectedGoal !== '自定义目标' || customGoal.trim())
+  const canSubmit = scene.trim().length >= 6
 
   const handleEnter = () => {
     if (!canSubmit) {
-      showToast('请先选择一个学习目标', 'warning', 2200)
+      showToast('请简单描述一个你想解决的视觉场景', 'warning', 2200)
       return
     }
     setEnterLoading(true)
-    /* 写入完成 onboarding（合并原 Onboarding 能力） */
-    learn.finishOnboarding(selectedGoal, customGoal.trim())
-    try { localStorage.setItem('vf_welcome_seen', '1') } catch (_) {}
+    const normalizedScene = scene.trim()
+    // 旧学习状态仍以“自定义目标”兼容保存；首页以原始情景作为真实入口。
+    learn.finishOnboarding('自定义目标', normalizedScene)
+    try {
+      localStorage.setItem('vf_welcome_seen', '1')
+      localStorage.setItem('vf_pending_scenario', normalizedScene)
+    } catch (_) {}
     /* 关键：把当前用户名标记为「老用户」，以后再用此账号登录不会再弹 Welcome */
     markCurrentAsOld(user?.username)
-    showToast('欢迎进入 Vision-Forge 🚀', 'success', 1500)
+    showToast('情景已记录，接下来一起把它理清楚', 'success', 1500)
     setTimeout(() => {
       navigate('/', { replace: true })
     }, 600)
@@ -207,7 +204,7 @@ export default function Welcome() {
       </div>
 
       {/* ──── 主体卡片（一屏） ──── */}
-      <div style={{
+      <div className="vf-welcome-card" style={{
         maxWidth: 1080, width: '100%', margin: '0 auto',
         background: '#fff', borderRadius: 22,
         padding: '28px 36px 26px',
@@ -257,12 +254,12 @@ export default function Welcome() {
             fontSize: 13, color: '#64748b',
             margin: 0, lineHeight: 1.6,
           }}>
-            4 个智能体围绕共享黑板协同辅导，全程陪伴你的 AI 学习闭环。
+            从一个真实想法开始，AI 会结合你的情况，把计算机视觉概念一步步讲清楚。
           </p>
         </div>
 
         {/* ──── 4 智能体（一行紧凑） ──── */}
-        <div style={{
+        <div className="vf-welcome-agents" style={{
           position: 'relative', zIndex: 1,
           display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 10,
           marginBottom: 18,
@@ -308,7 +305,7 @@ export default function Welcome() {
           })}
         </div>
 
-        {/* ──── 5 阶段学习流程（横向紧凑） ──── */}
+        {/* ──── 自适应学习流程 ──── */}
         <div style={{
           position: 'relative', zIndex: 1,
           background: 'linear-gradient(180deg, #f8fafc, #fafbff)',
@@ -323,17 +320,17 @@ export default function Welcome() {
               borderRadius: 2, background: 'linear-gradient(180deg, #3b82f6, #8b5cf6)',
             }} />
             <h2 style={{ fontSize: 13, fontWeight: 700, color: '#1e293b', margin: 0 }}>
-              5 阶段学习闭环
+              从现实场景开始
             </h2>
             <span style={{
               fontSize: 10, color: '#94a3b8',
               padding: '1px 8px', background: '#fff',
               border: '1px solid #e2e8f0', borderRadius: 999,
-            }}>选目标 → 评估反馈</span>
+            }}>情景 → 理解 → 按需实践</span>
           </div>
 
-          <div style={{
-            display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: 10,
+          <div className="vf-welcome-flow" style={{
+            display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 10,
             position: 'relative',
           }}>
             {/* 连接线 */}
@@ -378,7 +375,7 @@ export default function Welcome() {
           </div>
         </div>
 
-        {/* ──── 选目标（合并原 Onboarding） ──── */}
+        {/* ──── 开放情景输入 ──── */}
         <div style={{ position: 'relative', zIndex: 1, marginBottom: 16 }}>
           <div style={{
             display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10,
@@ -388,24 +385,46 @@ export default function Welcome() {
               borderRadius: 2, background: 'linear-gradient(180deg, #8b5cf6, #ec4899)',
             }} />
             <h2 style={{ fontSize: 13, fontWeight: 700, color: '#1e293b', margin: 0 }}>
-              告诉 AI 导师你的学习目标
+              你想让计算机看懂什么？
             </h2>
             <span style={{ fontSize: 10, color: '#94a3b8' }}>
-              选定后将生成 5 阶段主线任务
+              不需要提前知道分类、检测或分割
             </span>
           </div>
 
-          <div style={{
-            display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: 10,
+          <textarea
+            value={scene}
+            onChange={(e) => setScene(e.target.value)}
+            onKeyDown={(e) => {
+              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && canSubmit) handleEnter()
+            }}
+            placeholder="例如：我想通过照片判断水果是不是坏了，如果坏了，还想知道坏在什么地方……"
+            aria-label="描述一个想解决的计算机视觉场景"
+            rows={3}
+            style={{
+              width: '100%', padding: '13px 15px', boxSizing: 'border-box', resize: 'vertical',
+              borderRadius: 12, border: '1.5px solid #c7d2fe', outline: 'none',
+              background: 'linear-gradient(180deg, #fff, #fafbff)', color: '#1e293b',
+              fontSize: 13, lineHeight: 1.65, fontFamily: 'inherit',
+              boxShadow: '0 4px 14px rgba(99,102,241,0.06)',
+            }}
+          />
+
+          <div style={{ fontSize: 10, color: '#94a3b8', margin: '6px 2px 10px' }}>
+            说清楚你想识别的东西和希望得到的结果就够了，其他信息可以在对话中慢慢补充。
+          </div>
+
+          <div className="vf-welcome-scenes" style={{
+            display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 8,
           }}>
-            {GOAL_OPTIONS.map((opt) => {
-              const isSelected = selectedGoal === opt.key
+            {SCENE_STARTERS.map((opt) => {
+              const isSelected = scene === opt.prompt
               return (
                 <button
-                  key={opt.key}
-                  onClick={() => setSelectedGoal(opt.key)}
+                  key={opt.title}
+                  onClick={() => setScene(opt.prompt)}
                   style={{
-                    textAlign: 'center', padding: '10px 8px', borderRadius: 10,
+                    textAlign: 'left', padding: '9px 10px', borderRadius: 10,
                     border: isSelected ? `2px solid ${opt.color}` : '1px solid #e2e8f0',
                     background: isSelected ? opt.bg : '#fff',
                     cursor: 'pointer', transition: 'all 0.2s',
@@ -414,9 +433,11 @@ export default function Welcome() {
                   onMouseEnter={(e) => { if (!isSelected) e.currentTarget.style.borderColor = opt.color }}
                   onMouseLeave={(e) => { if (!isSelected) e.currentTarget.style.borderColor = '#e2e8f0' }}
                 >
-                  <div style={{ fontSize: 22, marginBottom: 2 }}>{opt.icon}</div>
-                  <div style={{ fontSize: 11, fontWeight: 700, color: '#1e293b' }}>
-                    {opt.title}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <span style={{ fontSize: 18 }}>{opt.icon}</span>
+                    <span style={{ fontSize: 10, fontWeight: 700, color: '#334155', lineHeight: 1.35 }}>
+                      {opt.title}
+                    </span>
                   </div>
                   {isSelected && (
                     <span style={{
@@ -432,20 +453,6 @@ export default function Welcome() {
             })}
           </div>
 
-          {/* 自定义输入 */}
-          {selectedGoal === '自定义目标' && (
-            <input
-              value={customGoal}
-              onChange={(e) => setCustomGoal(e.target.value)}
-              placeholder="例如：我想在无人机航拍图像上做小目标检测..."
-              style={{
-                marginTop: 10, width: '100%', padding: '10px 14px',
-                borderRadius: 10, border: '1.5px solid #8b5cf6',
-                fontSize: 12, outline: 'none', background: '#faf5ff',
-                color: '#1e293b', boxSizing: 'border-box',
-              }}
-            />
-          )}
         </div>
 
         {/* ──── CTA ──── */}
@@ -491,18 +498,24 @@ export default function Welcome() {
               </>
             ) : (
               <>
-                <span>开始学习</span>
+                <span>开始探索这个情景</span>
                 <span style={{ fontSize: 16 }}>→</span>
               </>
             )}
           </button>
           <div style={{ fontSize: 10, color: '#94a3b8' }}>
-            💡 可随时在「个人空间」切换目标
+            💡 下一步只会澄清一个关键问题，不会立刻要求你搭模型
           </div>
         </div>
       </div>
 
       <style>{`
+        @media (max-width: 720px) {
+          .vf-welcome-card { padding: 22px 16px !important; border-radius: 16px !important; }
+          .vf-welcome-agents { grid-template-columns: repeat(2, 1fr) !important; }
+          .vf-welcome-flow { grid-template-columns: repeat(2, 1fr) !important; }
+          .vf-welcome-scenes { grid-template-columns: repeat(2, 1fr) !important; }
+        }
         @keyframes spin {
           0% { transform: rotate(0deg); }
           100% { transform: rotate(360deg); }

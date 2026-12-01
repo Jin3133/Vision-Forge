@@ -64,8 +64,8 @@ export default function NotificationDrawer({ open, onClose }) {
     }
     /* 预留：跳转到对应业务页面 */
     if (item.meta?.link) {
-      // window.location.hash = '#' + item.meta.link
-      console.log('[notification] navigate →', item.meta.link)
+      window.location.hash = '#' + item.meta.link
+      onClose()
     }
   }
 
@@ -229,7 +229,7 @@ export default function NotificationDrawer({ open, onClose }) {
           fontSize: 11, color: '#94a3b8', textAlign: 'center',
           background: '#fafbfc',
         }}>
-          仅展示最近 30 天内的通知 · Mock 数据
+          通知按当前账号保存 · 仅展示最近 30 天
         </div>
       </aside>
     </>

@@ -73,6 +73,8 @@ export default function Register() {
           name: form.realName,
           role: 'student',
           class_name: form.major || '',
+          student_id: form.studentId,
+          major: form.major,
         }),
       })
       const data = await res.json()
@@ -81,21 +83,11 @@ export default function Register() {
         setLoading(false)
         return
       }
-      // 保存注册信息到 localStorage（兼容旧逻辑）
-      localStorage.setItem('registeredUser', JSON.stringify({
-        realName: form.realName, username: form.username,
-        studentId: form.studentId, major: form.major,
-      }))
       setLoading(false)
       navigate('/login')
     } catch (_) {
-      // 后端不可用 → 纯本地注册（Mock 模式降级）
-      localStorage.setItem('registeredUser', JSON.stringify({
-        realName: form.realName, username: form.username,
-        studentId: form.studentId, major: form.major,
-      }))
+      setErrors({ username: '注册服务暂不可用，请稍后重试' })
       setLoading(false)
-      navigate('/login')
     }
   }
 

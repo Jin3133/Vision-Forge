@@ -361,7 +361,7 @@ export default function ForgotPassword() {
                   </div>
                 )}
                 <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 6 }}>
-                  💡 Mock 演示验证码：<strong style={{ color: '#3b82f6', letterSpacing: 2 }}>888888</strong>
+                  测试期间如需重置密码，请联系测试管理员。
                 </div>
               </div>
 

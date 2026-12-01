@@ -8,9 +8,10 @@
  * 设计：保持平台统一的"深蓝+浅灰+圆角"风格
  */
 
-import { useState, useContext, useEffect, useMemo } from 'react'
+import { useState, useContext, useEffect } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { UserContext } from '../App.jsx'
+import { useAuth } from '../AuthContext.jsx'
 
 /* 8 个 emoji 头像（与 Profile 保持一致） */
 const AVATAR_LIST = ['👤', '😀', '😎', '🤓', '🧑‍💻', '👨‍🎓', '🦁', '🚀', '🐯', '🌟']
@@ -66,6 +67,7 @@ function StatusToast({ kind, message }) {
 
 export default function AccountSettings({ embedded = false, onClose }) {
   const { user, setUser } = useContext(UserContext)
+  const { logout } = useAuth()
   const [searchParams, setSearchParams] = useSearchParams()
   const initialTab = searchParams.get('tab') || 'profile'
   const [tab, setTab] = useState(initialTab) // 'profile' | 'password' | 'security'
@@ -75,30 +77,33 @@ export default function AccountSettings({ embedded = false, onClose }) {
     if (t === 'profile' || t === 'password' || t === 'security') setTab(t)
   }, [searchParams])
 
-  const [profile, setProfile] = useState(() => {
-    try {
-      const cached = JSON.parse(localStorage.getItem('vf_profile') || 'null')
-      return cached || { ...user }
-    } catch { return { ...user } }
-  })
+  const [profile, setProfile] = useState({ ...user })
+  const [saving, setSaving] = useState(false)
 
   const [errors, setErrors] = useState({})
   const [toast, setToast] = useState({ kind: 'info', message: '' })
   const [pwdForm, setPwdForm] = useState({ old: '', next: '', confirm: '' })
 
-  const accountCreatedAt = useMemo(() => {
-    try {
-      const ts = localStorage.getItem('vf_account_created_at')
-      if (ts) return new Date(Number(ts)).toLocaleString('zh-CN')
-      const now = Date.now()
-      localStorage.setItem('vf_account_created_at', String(now))
-      return new Date(now).toLocaleString('zh-CN')
-    } catch { return '—' }
-  }, [])
+  const accountCreatedAt = profile.createTime ? new Date(profile.createTime).toLocaleString('zh-CN') : '—'
 
   useEffect(() => {
-    try { localStorage.setItem('vf_profile', JSON.stringify(profile)) } catch {}
-  }, [profile])
+    const token = localStorage.getItem('vf_auth_token') || sessionStorage.getItem('vf_auth_token') || ''
+    fetch('/api/users/me', { headers: { Authorization: `Bearer ${token}` } })
+      .then(async response => {
+        if (!response.ok) throw new Error('个人资料加载失败')
+        const data = await response.json()
+        const next = {
+          id: data.id, username: data.username, name: data.name, role: data.role,
+          avatar: data.avatar || '👤', studentId: data.student_id || '', college: data.college || '',
+          major: data.major || '', email: data.email || '', phone: data.phone || '',
+          className: data.class_name || '', createTime: data.create_time,
+          passwordChangedAt: data.password_changed_at,
+        }
+        setProfile(next)
+        setUser(next)
+      })
+      .catch(error => setToast({ kind: 'error', message: error.message }))
+  }, [setUser])
 
   useEffect(() => {
     if (!toast.message) return
@@ -117,10 +122,26 @@ export default function AccountSettings({ embedded = false, onClose }) {
     return Object.keys(e).length === 0
   }
 
-  const saveProfile = () => {
+  const saveProfile = async () => {
     if (!validateProfile()) return
-    setUser(profile)
-    setToast({ kind: 'success', message: '个人信息已保存' })
+    setSaving(true)
+    try {
+      const token = localStorage.getItem('vf_auth_token') || sessionStorage.getItem('vf_auth_token') || ''
+      const response = await fetch('/api/users/me', {
+        method: 'PUT', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          name: profile.name, avatar: profile.avatar || '👤', student_id: profile.studentId,
+          college: profile.college, major: profile.major, email: profile.email || '', phone: profile.phone || '',
+        }),
+      })
+      if (!response.ok) throw new Error((await response.json()).detail || '保存失败')
+      setUser(profile)
+      setToast({ kind: 'success', message: '个人信息已保存到账号' })
+    } catch (error) {
+      setToast({ kind: 'error', message: typeof error.message === 'string' ? error.message : '保存失败' })
+    } finally {
+      setSaving(false)
+    }
   }
 
   const validatePwd = () => {
@@ -135,28 +156,30 @@ export default function AccountSettings({ embedded = false, onClose }) {
     return Object.keys(e).length === 0
   }
 
-  const submitPassword = () => {
+  const submitPassword = async () => {
     if (!validatePwd()) return
     try {
-      const stored = JSON.parse(localStorage.getItem('vf_password') || 'null')
-      const currentHash = stored?.hash || btoa('123456')
-      if (btoa(pwdForm.old) !== currentHash) {
-        setErrors({ old: '原密码不正确，默认密码为 123456' })
-        return
+      setSaving(true)
+      const token = localStorage.getItem('vf_auth_token') || sessionStorage.getItem('vf_auth_token') || ''
+      const response = await fetch('/api/users/change-password', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ old_password: pwdForm.old, new_password: pwdForm.next }),
+      })
+      if (!response.ok) {
+        const body = await response.json()
+        if (response.status === 400) setErrors({ old: body.detail || '原密码不正确' })
+        throw new Error(body.detail || '修改失败')
       }
-      localStorage.setItem('vf_password', JSON.stringify({
-        hash: btoa(pwdForm.next),
-        updatedAt: new Date().toISOString(),
-      }))
       setToast({ kind: 'success', message: '密码修改成功，3 秒后将自动退出登录…' })
       setPwdForm({ old: '', next: '', confirm: '' })
       setTimeout(() => {
-        localStorage.removeItem('isLoggedIn')
+        logout()
         window.location.hash = '#/login'
-        window.location.reload()
       }, 3000)
     } catch (err) {
       setToast({ kind: 'error', message: '修改失败：' + (err.message || '未知错误') })
+    } finally {
+      setSaving(false)
     }
   }
 
@@ -277,12 +300,12 @@ export default function AccountSettings({ embedded = false, onClose }) {
                 background: '#f1f5f9', color: '#475569',
                 border: '1px solid #e2e8f0', cursor: 'pointer', fontWeight: 500,
               }}>取消</button>
-              <button onClick={saveProfile} style={{
+              <button onClick={saveProfile} disabled={saving} style={{
                 padding: '10px 20px', borderRadius: 10, fontSize: 13,
                 background: 'linear-gradient(90deg, #3b82f6, #6366f1)',
                 color: '#fff', border: 'none', cursor: 'pointer', fontWeight: 600,
                 boxShadow: '0 4px 12px -2px rgba(59,130,246,0.35)',
-              }}>保存修改</button>
+              }}>{saving ? '保存中…' : '保存修改'}</button>
             </div>
           </div>
         )}
@@ -291,7 +314,7 @@ export default function AccountSettings({ embedded = false, onClose }) {
           <div style={{ maxWidth: 480, margin: '0 auto' }}>
             <h3 style={{ fontSize: 15, fontWeight: 700, color: '#1e293b', margin: '0 0 6px' }}>修改登录密码</h3>
             <p style={{ fontSize: 12, color: '#94a3b8', margin: '0 0 20px' }}>
-              修改成功后系统会要求你重新登录；首次登录的默认密码为 <code style={{ background: '#f1f5f9', padding: '1px 6px', borderRadius: 4 }}>123456</code>
+              修改成功后系统会要求你重新登录，以确保账号安全。
             </p>
 
             <div style={{
@@ -332,12 +355,12 @@ export default function AccountSettings({ embedded = false, onClose }) {
                 background: '#f1f5f9', color: '#475569',
                 border: '1px solid #e2e8f0', cursor: 'pointer', fontWeight: 500,
               }}>清空</button>
-              <button onClick={submitPassword} style={{
+              <button onClick={submitPassword} disabled={saving} style={{
                 padding: '10px 20px', borderRadius: 10, fontSize: 13,
                 background: 'linear-gradient(90deg, #3b82f6, #6366f1)',
                 color: '#fff', border: 'none', cursor: 'pointer', fontWeight: 600,
                 boxShadow: '0 4px 12px -2px rgba(59,130,246,0.35)',
-              }}>提交修改</button>
+              }}>{saving ? '提交中…' : '提交修改'}</button>
             </div>
           </div>
         )}
@@ -348,10 +371,10 @@ export default function AccountSettings({ embedded = false, onClose }) {
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
               {[
-                { icon: '🆔', label: '用户名', value: profile.username || user.name || 'demo_user', locked: true, note: '用户名一经创建不可修改' },
-                { icon: '🛡️', label: '用户身份', value: '学生', locked: true, note: '由管理员维护，需要变更请联系管理员' },
+                { icon: '🆔', label: '用户名', value: profile.username || '—', locked: true, note: '用户名一经创建不可修改' },
+                { icon: '🛡️', label: '用户身份', value: ({ student: '学生', teacher: '教师', admin: '管理员' })[profile.role] || profile.role || '—', locked: true, note: '由管理员维护，需要变更请联系管理员' },
                 { icon: '📅', label: '账户创建时间', value: accountCreatedAt, locked: true, note: '账号首次登录时间' },
-                { icon: '🔐', label: '密码最后修改时间', value: (() => { try { const s = JSON.parse(localStorage.getItem('vf_password') || 'null'); return s?.updatedAt ? new Date(s.updatedAt).toLocaleString('zh-CN') : '从未修改' } catch { return '从未修改' } })(), locked: true, note: '密码修改后请记得重新登录' },
+                { icon: '🔐', label: '密码最后修改时间', value: profile.passwordChangedAt ? new Date(profile.passwordChangedAt).toLocaleString('zh-CN') : '从未修改', locked: true, note: '密码修改后请记得重新登录' },
               ].map((row, i) => (
                 <div key={i} style={{
                   display: 'flex', alignItems: 'center', gap: 14, padding: '14px 16px',
@@ -373,20 +396,13 @@ export default function AccountSettings({ embedded = false, onClose }) {
               fontSize: 12, color: '#991b1b', lineHeight: 1.6,
             }}>
               <strong>⚠️ 注销账号</strong><br />
-              注销后账号所有学习数据、上传资料、收藏内容将被永久清除且无法恢复。
+              账号注销涉及对话、实验、数据集和通知的关联清理，目前暂未开放自助操作。
               <div style={{ marginTop: 10 }}>
-                <button onClick={() => {
-                  if (window.confirm('确定要注销账号吗？此操作不可撤销！')) {
-                    Object.keys(localStorage).filter(k => k.startsWith('vf_')).forEach(k => localStorage.removeItem(k))
-                    localStorage.removeItem('isLoggedIn')
-                    window.location.hash = '#/login'
-                    window.location.reload()
-                  }
-                }} style={{
+                <button disabled style={{
                   padding: '6px 14px', borderRadius: 8, fontSize: 12,
-                  background: '#ef4444', color: '#fff', border: 'none',
-                  cursor: 'pointer', fontWeight: 600,
-                }}>申请注销账号</button>
+                  background: '#cbd5e1', color: '#fff', border: 'none',
+                  cursor: 'not-allowed', fontWeight: 600,
+                }}>请联系管理员</button>
               </div>
             </div>
           </div>

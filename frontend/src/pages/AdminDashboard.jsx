@@ -121,7 +121,7 @@ function Sidebar({ collapsed, setCollapsed, active, setActive, userCount, naviga
       width: collapsed ? 64 : 240, height: '100vh',
       background: 'rgba(12,16,46,0.95)', borderRight: `1px solid ${C.border}`,
       display: 'flex', flexDirection: 'column', transition: 'width 0.3s', flexShrink: 0,
-      overflow: 'hidden', flexShrink: 0,
+        overflow: 'hidden',
     }}>
       {/* logo */}
       <div style={{ padding: collapsed ? '20px 12px' : '20px 16px', borderBottom: `1px solid ${C.border}`, cursor: 'pointer' }} onClick={() => setCollapsed(!collapsed)}>
@@ -425,20 +425,20 @@ function UsersPage() {
     catch (e) { show('error', e.message) }
   }
 
-  const handleDelete = async (username) => {
+  const handleDelete = async (userId, username) => {
     if (!confirm(`确定删除 ${username}？不可撤销。`)) return
-    try { await deleteUser(username); show('success', `${username} 已删除`); load() }
+    try { await deleteUser(userId); show('success', `${username} 已删除`); load() }
     catch (e) { show('error', e.message) }
   }
 
-  const handleRole = async (username, newRole) => {
-    try { await updateUserRole(username, newRole); show('success', `${username} → ${ROLE_LABELS[newRole]}`); load() }
+  const handleRole = async (userId, username, newRole) => {
+    try { await updateUserRole(userId, newRole); show('success', `${username} → ${ROLE_LABELS[newRole]}`); load() }
     catch (e) { show('error', e.message) }
   }
 
-  const handleResetPwd = async (username) => {
+  const handleResetPwd = async (userId, username) => {
     if (!confirm(`重置 ${username} 密码为其用户名？`)) return
-    try { await resetUserPassword(username); show('success', `${username} 密码已重置`) }
+    try { await resetUserPassword(userId); show('success', `${username} 密码已重置`) }
     catch (e) { show('error', e.message) }
   }
 
@@ -480,7 +480,7 @@ function UsersPage() {
                   <td style={{ ...tdN, padding: '10px 14px' }}><strong>{u.username}</strong></td>
                   <td style={{ ...tdN, padding: '10px 14px' }}>{u.name || '—'}</td>
                   <td style={{ ...tdN, padding: '10px 14px' }}>
-                    <select value={u.role} onChange={e => handleRole(u.username, e.target.value)}
+                    <select value={u.role} onChange={e => handleRole(u.id, u.username, e.target.value)}
                       style={{ background: 'rgba(10,14,42,0.6)', border: '1px solid rgba(255,255,255,0.1)', color: ROLE_COLORS_NEON[u.role] || C.white, fontSize: 11, fontWeight: 600, padding: '3px 6px', borderRadius: 2 }}>
                       {ROLES.map(r => <option key={r} value={r}>{ROLE_LABELS[r]}</option>)}
                     </select>
@@ -489,8 +489,8 @@ function UsersPage() {
                   <td style={{ ...tdN, padding: '10px 14px' }}>{u.create_time ? new Date(u.create_time).toLocaleDateString('zh-CN') : '—'}</td>
                   <td style={{ ...tdN, padding: '10px 14px', textAlign: 'center' }}>
                     <div style={{ display: 'flex', gap: 6, justifyContent: 'center' }}>
-                      <button onClick={() => handleResetPwd(u.username)} style={btnN(C.warning)}>🔑</button>
-                      <button onClick={() => handleDelete(u.username)} style={btnN(C.danger)}>🗑</button>
+                      <button onClick={() => handleResetPwd(u.id, u.username)} style={btnN(C.warning)}>🔑</button>
+                      <button onClick={() => handleDelete(u.id, u.username)} style={btnN(C.danger)}>🗑</button>
                     </div>
                   </td>
                 </tr>

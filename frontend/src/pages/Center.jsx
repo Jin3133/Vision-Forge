@@ -1,3 +1,5 @@
+import { JourneyHistory } from '../components/learning/LearningJourney.jsx'
+import { accountStorageKey } from '../accountStorage.js'
 import React, { useEffect, useMemo } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import {
@@ -33,6 +35,7 @@ const DIM_DESC = {
   '兴趣程度': '对当前主题的好奇心、主动探索意愿与内在驱动力。兴趣是最好的学习燃料。',
   '代码能力': '独立编写、调试、阅读代码的综合能力。深度学习最终要落到代码与工程实践上。',
 }
+const CONFIDENCE_LABELS = { low: '初步', medium: '较稳定', high: '高置信' }
 
 // 学习画像 —— 与项目其它页面统一的卡片样式
 const PT_CARD = {
@@ -48,11 +51,28 @@ function PortraitTech() {
   const learn = useLearn()
   const portrait = learn.learnerPortrait || { dimensions: {}, aiReview: {}, overallScore: 0 }
 
+  useEffect(() => {
+    const sessionId = localStorage.getItem(accountStorageKey('vf_session_id'))
+    const token = localStorage.getItem('vf_auth_token') || sessionStorage.getItem('vf_auth_token') || ''
+    if (!sessionId || !token) return
+    let cancelled = false
+    fetch(`/api/learner-profile/${encodeURIComponent(sessionId)}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    }).then(async response => {
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      return response.json()
+    }).then(data => {
+      if (!cancelled && data.profile) learn.replaceLearnerPortrait?.(data.profile)
+    }).catch(error => console.warn('学习画像加载失败:', error))
+    return () => { cancelled = true }
+  }, [])
+
   // 从 LearnContext 构建维度数据
   const dims = useMemo(() => {
     return Object.entries(portrait.dimensions || {}).map(([key, d]) => ({
       key, value: d.value || 0, color: DIM_COLORS[key] || '#3b82f6',
-      icon: DIM_ICONS[key] || '📊', trend: d.trend || [], description: d.description || DIM_DESC[key] || '',
+      icon: DIM_ICONS[key] || '📊', trend: d.trend || [], description: d.basis || d.description || DIM_DESC[key] || '',
+      confidence: d.confidence || 'low', evidenceCount: d.evidence_count || 0,
     }))
   }, [portrait.dimensions])
 
@@ -97,6 +117,12 @@ function PortraitTech() {
     }
   }, [dims, overallNow, portrait.aiReview])
 
+  if (!dims.length) return <div style={{ padding: 24, background: '#fff', borderRadius: 12 }}>
+    <h3>还没有足够的学习画像证据</h3>
+    <p>先从上方学习记录继续练习。作答表现会保留在每次学习的小结中，画像需要进一步评估。</p>
+    <button onClick={() => navigate('/')}>回到分步学习</button>
+  </div>
+
   const sectionTitle = {
     fontSize: 15, fontWeight: 700, color: '#1e293b', margin: '0 0 14px',
   }
@@ -140,7 +166,7 @@ function PortraitTech() {
           {/* 6 维迷你条 */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             {dims.map(d => (
-              <div key={d.key} style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <div key={d.key} title={`${d.description}（${d.evidenceCount} 条证据）`} style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <span style={{ fontSize: 14, width: 18 }}>{d.icon}</span>
                 <span style={{ color: '#475569', fontSize: 12, width: 56 }}>{d.key}</span>
                 <div style={{ flex: 1, height: 6, background: '#f1f5f9', borderRadius: 3, overflow: 'hidden' }}>
@@ -150,9 +176,28 @@ function PortraitTech() {
                   }} />
                 </div>
                 <span style={{ color: d.color, fontSize: 12, fontWeight: 700, width: 32, textAlign: 'right' }}>{d.value}</span>
+                <span style={{ color: d.confidence === 'high' ? '#047857' : d.confidence === 'medium' ? '#2563eb' : '#92400e', background: d.confidence === 'high' ? '#ecfdf5' : d.confidence === 'medium' ? '#eff6ff' : '#fffbeb', fontSize: 9, padding: '2px 5px', borderRadius: 5, width: 36, textAlign: 'center' }}>{CONFIDENCE_LABELS[d.confidence]}</span>
               </div>
             ))}
           </div>
+          <div style={{ marginTop: 14, padding: '9px 10px', borderRadius: 8, background: '#f8fafc', color: '#64748b', fontSize: 11, lineHeight: 1.6 }}>
+            分数是 Evaluator 根据现有证据形成的动态估计；“初步”表示后续作答和实践可能带来较大修正。
+          </div>
+        </div>
+      </div>
+
+      <div style={{ ...PT_CARD, marginBottom: 20 }}>
+        <h3 style={sectionTitle}>🔎 Evaluator 判断依据</h3>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 10 }}>
+          {dims.map(d => (
+            <div key={d.key} style={{ padding: 12, border: '1px solid #e2e8f0', borderRadius: 10, background: '#f8fafc' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, marginBottom: 5 }}>
+                <strong style={{ fontSize: 12, color: '#334155' }}>{d.icon} {d.key}</strong>
+                <span style={{ fontSize: 10, color: '#64748b' }}>{CONFIDENCE_LABELS[d.confidence]} · {d.evidenceCount} 条证据</span>
+              </div>
+              <div style={{ fontSize: 11, lineHeight: 1.65, color: '#64748b' }}>{d.description}</div>
+            </div>
+          ))}
         </div>
       </div>
 
@@ -313,6 +358,7 @@ export default function Center() {
 
   return (
     <div style={{ padding: '8px 16px 16px', maxWidth: 1200, margin: '0 auto' }}>
+      <JourneyHistory />
       {activeTab === 'portrait' && <PortraitTech />}
       {activeTab === 'map' && <MapTab />}
     </div>

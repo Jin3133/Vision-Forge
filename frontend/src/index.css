@@ -59,3 +59,31 @@ input:focus, textarea:focus, select:focus { border-color: var(--primary); box-sh
   border-bottom: 2px solid var(--primary);
   color: var(--primary);
 }
+
+.chat-composer { display:flex; align-items:flex-end; gap:9px; padding:8px 9px; border:1px solid #dbe3ef; border-radius:14px; background:#fff; box-shadow:0 4px 16px rgba(15,23,42,.06); transition:.2s ease; }
+.chat-composer:focus-within { border-color:#818cf8; box-shadow:0 0 0 3px rgba(99,102,241,.1),0 6px 20px rgba(15,23,42,.07); }
+.chat-composer textarea:focus { box-shadow:none; }
+
+.chat-markdown { overflow-wrap:anywhere; }
+.chat-markdown > :first-child { margin-top:0; }
+.chat-markdown > :last-child { margin-bottom:0; }
+.chat-markdown p { margin:0 0 9px; }
+.chat-markdown h1,.chat-markdown h2,.chat-markdown h3,.chat-markdown h4 { color:#172033; line-height:1.35; margin:16px 0 8px; }
+.chat-markdown h1 { font-size:18px; border-bottom:1px solid #dbe3ef; padding-bottom:7px; }
+.chat-markdown h2 { font-size:16px; border-bottom:1px solid #e5eaf1; padding-bottom:5px; }
+.chat-markdown h3 { font-size:14px; }
+.chat-markdown h4 { font-size:13px; }
+.chat-markdown ul,.chat-markdown ol { margin:7px 0 10px 20px; padding-left:5px; }
+.chat-markdown li { margin:4px 0; padding-left:2px; }
+.chat-markdown li::marker { color:#6366f1; font-weight:700; }
+.chat-markdown blockquote { margin:10px 0; padding:8px 12px; border-left:3px solid #818cf8; border-radius:0 8px 8px 0; background:#eef2ff; color:#475569; }
+.chat-markdown code { padding:2px 5px; border-radius:5px; background:#e2e8f0; color:#be123c; font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace; font-size:.9em; }
+.chat-markdown pre { margin:10px 0; padding:13px 14px; border:1px solid #334155; border-radius:10px; background:#0f172a; color:#e2e8f0; overflow-x:auto; line-height:1.65; }
+.chat-markdown pre code { padding:0; background:transparent; color:inherit; font-size:12px; }
+.chat-markdown table { display:block; width:100%; overflow-x:auto; margin:10px 0; border-collapse:collapse; }
+.chat-markdown th,.chat-markdown td { min-width:90px; padding:7px 9px; border:1px solid #dbe3ef; text-align:left; }
+.chat-markdown th { background:#eef2ff; color:#3730a3; font-weight:700; }
+.chat-markdown tr:nth-child(even) td { background:rgba(248,250,252,.75); }
+.chat-markdown hr { border:0; border-top:1px solid #dbe3ef; margin:14px 0; }
+.chat-markdown a { color:#4f46e5; text-decoration:underline; text-underline-offset:2px; }
+.chat-markdown img { max-width:100%; border-radius:9px; }
