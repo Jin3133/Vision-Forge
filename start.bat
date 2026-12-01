@@ -18,18 +18,18 @@ if errorlevel 1 (
 if not exist "backend\static\index.html" (
     echo [提示] 首次运行，正在构建前端...
     cd frontend
-    call npm install
+    call npm ci
+    if errorlevel 1 exit /b 1
     call npm run build
+    if errorlevel 1 exit /b 1
     cd ..
-    xcopy /E /Y frontend\dist\* backend\static\
+    xcopy /E /I /Y frontend\dist\* backend\static\
+    if errorlevel 1 exit /b 1
 )
 
 :: 安装后端依赖（如需要）
-if not exist "backend\.deps_installed" (
-    echo [提示] 正在安装后端依赖...
-    pip install fastapi uvicorn pydantic pydantic-settings sqlalchemy openai python-jose passlib bcrypt chromadb -q
-    type nul > backend\.deps_installed
-)
+python -m pip install -r backend\requirements.txt -q
+if errorlevel 1 exit /b 1
 
 :: 启动服务
 echo.
