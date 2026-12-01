@@ -12,19 +12,30 @@ Vision-Forge 智能体调度器
 """
 
 import json
+import threading
 from typing import Callable, Optional, Dict, Any
 from core.state import state_manager, TaskState
 from core.logger import logger
 
-from agents.architect_agent import ArchitectAgent
-from agents.tutor_agent import TutorAgent
-from agents.evaluator_agent import EvaluatorAgent
-from agents.generator_agent import GeneratorAgent
+_agents: Dict[str, Any] = {}
+_agents_lock = threading.Lock()
 
-architect = ArchitectAgent()
-tutor = TutorAgent()
-evaluator = EvaluatorAgent()
-generator = GeneratorAgent()
+
+def _get_agent(name: str):
+    """按需创建智能体，使健康检查和非 LLM API 不依赖模型凭据。"""
+    if name in _agents:
+        return _agents[name]
+    with _agents_lock:
+        if name not in _agents:
+            if name == "architect":
+                from agents.architect_agent import ArchitectAgent
+                _agents[name] = ArchitectAgent()
+            elif name == "tutor":
+                from agents.tutor_agent import TutorAgent
+                _agents[name] = TutorAgent()
+            else:
+                raise ValueError(f"未知智能体: {name}")
+    return _agents[name]
 
 
 def _emit_content(emit_fn, delta: Dict[str, Any]):
@@ -69,7 +80,7 @@ def dispatch_agent(session_id: str, user_intent: str,
         })
         emit({"event": "stage", "agent": "architect", "status": "running"})
         try:
-            delta = architect.run(state_manager.get_state(session_id))
+            delta = _get_agent("architect").run(state_manager.get_state(session_id))
             state_manager.update_state(session_id, delta)
             emit({"event": "stage", "agent": "architect", "status": "done"})
             new_state = state_manager.get_state(session_id)
@@ -96,7 +107,7 @@ def dispatch_agent(session_id: str, user_intent: str,
             emit({"event": "stage", "agent": "tutor", "status": "running"})
             try:
                 state_manager.update_state(session_id, {"user_intent": user_intent, "current_step": "tutor_stage"})
-                delta = tutor.run(state_manager.get_state(session_id))
+                delta = _get_agent("tutor").run(state_manager.get_state(session_id))
                 state_manager.update_state(session_id, delta)
                 emit({"event": "stage", "agent": "tutor", "status": "done"})
                 _emit_content(emit, delta)
@@ -125,7 +136,7 @@ def dispatch_agent(session_id: str, user_intent: str,
             if state.socratic_state == "probing" and state.socratic_history:
                 state.socratic_history[-1]["answer"] = user_intent
                 state_manager.update_state(session_id, {"current_step": "socratic_stage"})
-                delta = architect.run(state_manager.get_state(session_id))
+                delta = _get_agent("architect").run(state_manager.get_state(session_id))
             else:
                 # 新探索：启动单轮引导（不强制多轮苏格拉底）
                 state.evaluation_results = {}
@@ -136,7 +147,7 @@ def dispatch_agent(session_id: str, user_intent: str,
                     "socratic_track": {},
                     "current_step": "architect_stage",
                 })
-                delta = architect.run(state_manager.get_state(session_id))
+                delta = _get_agent("architect").run(state_manager.get_state(session_id))
             state_manager.update_state(session_id, delta)
             emit({"event": "stage", "agent": "architect", "status": "done"})
             _emit_content(emit, delta)
@@ -162,7 +173,7 @@ def dispatch_agent(session_id: str, user_intent: str,
                     "user_intent": user_intent,
                     "current_step": "tutor_stage",
                 })
-                delta = tutor.run(state_manager.get_state(session_id))
+                delta = _get_agent("tutor").run(state_manager.get_state(session_id))
                 state_manager.update_state(session_id, delta)
                 emit({"event": "stage", "agent": "tutor", "status": "done"})
                 new_state = state_manager.get_state(session_id)
@@ -185,7 +196,7 @@ def dispatch_agent(session_id: str, user_intent: str,
                 "socratic_state": "synthesizing",
                 "current_step": "architect_stage",
             })
-            delta = architect.run(state_manager.get_state(session_id))
+            delta = _get_agent("architect").run(state_manager.get_state(session_id))
             state_manager.update_state(session_id, delta)
             emit({"event": "stage", "agent": "architect", "status": "done"})
             new_state = state_manager.get_state(session_id)

@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 from pathlib import Path
@@ -76,6 +77,23 @@ class TutorAgent(AgentBase):
 - 重点用 **加粗** 标注，禁止使用 *** 三重星号
 - 使用编号列表（1. 2. 3.）组织要点"""
         super().__init__(name="Tutor", role_prompt=role_prompt)
+
+    def prepare_learning_brief(self, state: TaskState, plan: Dict[str, Any]) -> str:
+        """根据 Architect 蓝图形成教学底稿，专注事实、例子和易错点。"""
+        prompt = f"""请根据资源蓝图编写一份供 Generator 使用的教学内容底稿。
+
+资源蓝图：
+{json.dumps(plan, ensure_ascii=False, indent=2)}
+
+要求：
+1. 逐项解释关键概念，明确输入、输出、适用问题与局限。
+2. 使用蓝图中的同一个视觉情景贯穿说明。
+3. 列出容易混淆的地方，并给出准确纠正。
+4. 给出 2-3 个可以检验理解的小问题，但不要宣称学生已经掌握。
+5. 不引用没有提供的源码、论文、指标或模型运行结果。
+6. 输出 Markdown 教学底稿，控制在 800-1400 字，不做最终版式包装。"""
+        system = "你是 Vision-Forge 的 Tutor。你负责教学准确性和启发式讲解，只依据资源蓝图与已知上下文，不虚构资料或学习结果。"
+        return self.call_llm(prompt, temperature=0.35, system_prompt=system).strip()
 
     def _resolve_source_files(self, state: TaskState) -> List[str]:
         """根据 sandbox_config 中的 nodes 动态确定要讲解的源码文件列表。

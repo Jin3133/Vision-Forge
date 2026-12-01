@@ -30,6 +30,29 @@ class Settings(BaseSettings):
     SECRET_KEY: str = "dev_key_only_for_testing_12345"
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 10080
+    DEFAULT_ADMIN_USERNAME: str = ""
+    DEFAULT_ADMIN_PASSWORD: str = ""
+    # 逗号分隔；开发环境默认只允许本地 Vite。生产环境应填写真实前端域名。
+    CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173"
+    EXPERIMENT_ARTIFACT_ROOT: str = str(_BASE_DIR / "artifacts" / "experiments")
+    TRAINING_MAX_CONCURRENT: int = 1
+    MLFLOW_TRACKING_ENABLED: bool = True
+    MLFLOW_TRACKING_URI: str = f"sqlite:///{_BASE_DIR / 'mlflow.db'}"
+    MLFLOW_ARTIFACT_ROOT: str = str(_BASE_DIR / "artifacts" / "mlflow")
+    MLFLOW_EXPERIMENT_NAME: str = "vision-forge-image-classification"
+    MLFLOW_UI_URL: str = "http://127.0.0.1:5000"
+    DATASET_STORAGE_ROOT: str = str(_BASE_DIR / "artifacts" / "datasets")
+    DATASET_MAX_UPLOAD_MB: int = 100
+    DATASET_MAX_EXTRACTED_MB: int = 500
+    DATASET_MAX_FILES: int = 10_000
+    DATASET_MAX_IMAGE_PIXELS: int = 40_000_000
+    # === Label Studio 标注服务（凭据仅从环境变量注入） ===
+    LABEL_STUDIO_ENABLED: bool = False
+    LABEL_STUDIO_URL: str = "http://127.0.0.1:8080"
+    LABEL_STUDIO_PUBLIC_URL: str = "http://127.0.0.1:8080"
+    LABEL_STUDIO_API_KEY: str = ""
+    LABEL_STUDIO_WEBHOOK_SECRET: str = ""
+    LABEL_STUDIO_LOCAL_FILES_ROOT: str = "/label-studio/files"
 
     # === 大模型配置 (统一从 .env 读取，切勿把真实 Key 写进源码) ===
     OPENAI_API_KEY: str = ""
@@ -42,6 +65,7 @@ class Settings(BaseSettings):
     SPARK_API_SECRET: str = ""
     SPARK_API_KEY: str = ""
     DEEPSEEK_API_KEY: str = ""
+    DEEPSEEK_MODEL: str = "deepseek-v4-flash"
     KIMI_API_KEY: str = ""
     CHATGLM_API_KEY: str = ""
     RAGFLOW_API_KEY: str = ""

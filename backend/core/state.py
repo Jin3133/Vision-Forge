@@ -39,6 +39,15 @@ class TaskState(BaseModel):
     session_id: str
     user_intent: str = ""
 
+    # 用户可见的对话记录。只保存最终展示给学生的消息，不保存提示词、
+    # 智能体中间推理或供应商密钥。
+    conversation_owner: str = ""
+    conversation_title: str = "新对话"
+    conversation_messages: List[Dict[str, Any]] = Field(default_factory=list)
+    learning_context: Dict[str, Any] = Field(default_factory=dict)
+    resource_workflow: Dict[str, Any] = Field(default_factory=dict)
+    learning_journey: Dict[str, Any] = Field(default_factory=dict)
+
     # 业务数据
     learner_profile: Dict[str, Any] = Field(default_factory=dict)
     sandbox_config: SandboxConfig = Field(default_factory=SandboxConfig)
@@ -201,7 +210,7 @@ class StateManager:
                     continue
 
                 # 针对历史记录、缺失知识点、苏格拉底对话历史的追加
-                if key in ["history", "missing_knowledge", "socratic_history"]:
+                if key in ["history", "missing_knowledge", "socratic_history", "conversation_messages"]:
                     if isinstance(value, list):
                         state_data[key].extend(value)
                     elif isinstance(value, str):
@@ -242,6 +251,37 @@ class StateManager:
             if self._persistence:
                 self._persistence.delete(session_id)
             logger.info(f"[StateManager] 会话 {session_id} 已销毁")
+
+    def get_existing_state(self, session_id: str) -> Optional[TaskState]:
+        """读取已有会话；不存在时不创建空状态。"""
+        with self._lock:
+            if session_id in self._states:
+                return self._states[session_id]
+            if self._persistence:
+                restored = self._persistence.load(session_id)
+                if restored:
+                    self._states[session_id] = restored
+                    return restored
+            return None
+
+    def list_conversations(self, owner: str) -> List[TaskState]:
+        """按持久化更新时间顺序返回某个账号拥有的对话。"""
+        with self._lock:
+            ordered_ids = (
+                self._persistence.list_sessions()
+                if self._persistence
+                else list(reversed(list(self._states.keys())))
+            )
+            result = []
+            for session_id in ordered_ids:
+                state = self._states.get(session_id)
+                if state is None and self._persistence:
+                    state = self._persistence.load(session_id)
+                    if state:
+                        self._states[session_id] = state
+                if state and state.conversation_owner == owner and state.conversation_messages:
+                    result.append(state)
+            return result
 
 
 # 实例化全局单例

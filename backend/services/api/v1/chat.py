@@ -59,7 +59,7 @@ async def chat_stream(data: ChatRequest):
         elif model_type == "deepseek":
             url = "https://api.deepseek.com/v1/chat/completions"
             headers["Authorization"] = f"Bearer {settings.DEEPSEEK_API_KEY}"
-            body.update({"model": "deepseek-chat"})
+            body.update({"model": settings.DEEPSEEK_MODEL})
 
         elif model_type == "kimi":
             url = "https://api.moonshot.cn/v1/chat/completions"

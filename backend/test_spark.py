@@ -8,18 +8,20 @@ current_dir = Path(__file__).resolve().parent
 root_dir = current_dir.parent
 load_dotenv(dotenv_path=root_dir / ".env")
 
-# 2. 初始化客户端 (利用 OpenAI 的 SDK 调用星火，实现无缝兼容)
-# SDK 会自动从环境变量中读取 OPENAI_API_KEY 和 OPENAI_API_BASE
-client = OpenAI(
-    api_key=os.getenv("OPENAI_API_KEY"),
-    base_url=os.getenv("OPENAI_API_BASE")
-)
-
-
-def test_chat():
+def run_chat_check():
+    """手动检查星火兼容接口；导入模块或运行 pytest 时不发起在线连接。"""
     print("🚀 正在通过 OpenAI 兼容接口连接讯飞星火大模型...")
 
     try:
+        api_key = os.getenv("OPENAI_API_KEY")
+        if not api_key:
+            raise RuntimeError("未配置 OPENAI_API_KEY")
+
+        client = OpenAI(
+            api_key=api_key,
+            base_url=os.getenv("OPENAI_API_BASE"),
+        )
+
         # 获取模型版本，如果没有配置默认使用 general
         model_version = os.getenv("SPARK_MODEL_VERSION", "general")
 
@@ -44,4 +46,4 @@ def test_chat():
 
 
 if __name__ == "__main__":
-    test_chat()
+    run_chat_check()

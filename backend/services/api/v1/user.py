@@ -4,13 +4,15 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Query
 from sqlalchemy.orm import Session
 from sqlalchemy import or_
 from typing import List
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 # ✅ 1. 修正数据库导入
 from core.database import get_db
 
 # ✅ 2. 修正模型与 Pydantic 结构导入
 from services.models.user import User
+from services.biz_logic.notifications import create_notification
+from services.models.notification import Notification
 from services.schemas.user import UserLogin, Token, UserInfo
 
 # ✅ 3. 修正认证服务导入 (确保你的 auth.py 放到了 services 目录下)
@@ -42,6 +44,8 @@ def login(user: UserLogin, request: Request, db: Session = Depends(get_db)):
     db_user.last_login = datetime.utcnow() + timedelta(hours=8)
     db_user.login_ip = client_ip
     db.commit()
+    if not db.query(Notification.id).filter(Notification.owner_user_id == db_user.id).first():
+        create_notification(db, db_user.id, "system", "欢迎使用 Vision-Forge", "你的对话、实验与通知已按当前账号独立保存。")
 
     # 生成Token，包含用户名和角色
     token_data = {"sub": db_user.username, "role": db_user.role}
@@ -62,7 +66,6 @@ class RegisterRequest(BaseModel):
     username: str
     password: str
     name: str = ""
-    role: str = "student"
     class_name: str = ""
 
 @router.post("/register", summary="用户注册")
@@ -76,12 +79,15 @@ def register_user(data: RegisterRequest, db: Session = Depends(get_db)):
         username=data.username,
         password=hash_password(data.password),
         name=data.name or data.username,
-        role=data.role if data.role in ["student", "teacher", "admin"] else "student",
+        # 公开注册不能由请求者自行提升为教师或管理员。
+        role="student",
         class_name=data.class_name,
         create_time=datetime.utcnow(),
     )
     db.add(new_user)
     db.commit()
+    db.refresh(new_user)
+    create_notification(db, new_user.id, "system", "欢迎使用 Vision-Forge", "账号已创建。你的对话、实验与通知将按账号独立保存。")
     return {"message": f"注册成功", "username": data.username}
 
 
@@ -110,7 +116,7 @@ def student_only(current_user: User = Depends(get_current_student)):
 # ✅ 修改密码接口（当前用户）
 class PasswordUpdate(BaseModel):
     old_password: str
-    new_password: str
+    new_password: str = Field(min_length=6)
 
 @router.post("/change-password", summary="修改密码")
 def change_password(
@@ -127,8 +133,31 @@ def change_password(
 
     # 设置新密码
     user.password = hash_password(data.new_password)
+    user.password_changed_at = datetime.utcnow()
     db.commit()
     return {"message": "密码修改成功"}
+
+
+class ProfileUpdate(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    avatar: str = Field(default="👤", max_length=16)
+    student_id: str = Field(default="", max_length=64)
+    college: str = Field(default="", max_length=120)
+    major: str = Field(default="", max_length=120)
+    email: str = Field(default="", max_length=255)
+    phone: str = Field(default="", max_length=32)
+
+
+@router.put("/me", response_model=UserInfo, summary="更新当前用户资料")
+def update_my_profile(data: ProfileUpdate, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    user = db.get(User, current_user.id)
+    if not user:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    for field, value in data.model_dump().items():
+        setattr(user, field, value.strip() if isinstance(value, str) else value)
+    db.commit()
+    db.refresh(user)
+    return user
 
 
 # ✅ 管理员：查看用户列表
@@ -142,11 +171,8 @@ def list_users(
     page_size: int = 15,
     role: str = None,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)  # 普通登录用户
+    current_admin: User = Depends(get_current_admin)
 ):
-    if role == "admin" and current_user.role != "admin":
-        raise HTTPException(status_code=403, detail="无权查看管理员信息")
-
     query = db.query(User)
     if role:
         query = query.filter(User.role == role)
@@ -167,6 +193,8 @@ def update_user_role(
     db: Session = Depends(get_db),
     current_admin: User = Depends(get_current_admin)
 ):
+    if data.new_role not in ["student", "teacher", "admin"]:
+        raise HTTPException(status_code=400, detail="无效的用户角色")
     user = db.query(User).filter(User.id == data.user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="用户不存在")
@@ -217,8 +245,12 @@ def reset_user_password(
 # ✅ 管理员：添加新用户
 class AddUserRequest(BaseModel):
     username: str
+    password: str = Field(min_length=6)
     name: str = ""
     role: str
+    class_name: str = ""
+    student_id: str = ""
+    major: str = ""
 
 @router.post("/add", summary="管理员添加新用户")
 def add_user(
@@ -235,32 +267,37 @@ def add_user(
         username=data.username,
         name=data.name,
         role=data.role,
-        password=hash_password(data.username),  # 默认密码 = 用户名
+        password=hash_password(data.password),
+        class_name=data.class_name,
+        student_id=data.student_id,
+        major=data.major,
         last_login=None,
         login_ip=None
     )
 
     db.add(new_user)
     db.commit()
-    return {"message": f"用户 {data.username} 添加成功，初始密码为其用户名"}
+    return {"message": f"用户 {data.username} 添加成功"}
 
 
 # ✅ 管理员：模糊搜索用户（支持用户名/姓名）
 @router.get("/search", summary="模糊搜索用户名或姓名（分页）")
 def search_users(
-    keyword: str,
+    keyword: str = "",
     page: int = 1,
     page_size: int = 15,
     role: str = None,
     db: Session = Depends(get_db),
     current_admin: User = Depends(get_current_admin)
 ):
-    query = db.query(User).filter(
-        or_(
-            User.username.ilike(f"%{keyword}%"),
-            User.name.ilike(f"%{keyword}%")
+    query = db.query(User)
+    if keyword:
+        query = query.filter(
+            or_(
+                User.username.ilike(f"%{keyword}%"),
+                User.name.ilike(f"%{keyword}%")
+            )
         )
-    )
     if role:
         query = query.filter(User.role == role)
 

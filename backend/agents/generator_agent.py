@@ -8,6 +8,7 @@ from services.data_services.benchmark_service import benchmark_service
 
 # 支持的全部资源类型
 RESOURCE_TYPES = ["讲义", "思维导图", "练习题", "PPT大纲", "拓展阅读", "实操案例"]
+LEARNING_RESOURCE_TYPES = ["概念讲解", "对照卡", "练习题", "学习小结"]
 
 
 class GeneratorAgent(AgentBase):
@@ -26,6 +27,67 @@ class GeneratorAgent(AgentBase):
 - 如需分隔视觉区域，使用 <hr> 标签或 CSS border
 - 不要输出任何 HTML 片段之外的解释性文字"""
         super().__init__(name="Generator", role_prompt=role_prompt)
+
+    def generate_learning_resource(
+        self,
+        state: TaskState,
+        material_type: str,
+        topic: str = "",
+        focus: str = "",
+        plan: Dict[str, Any] | None = None,
+        teaching_brief: str = "",
+        revision_instructions: List[str] | None = None,
+    ) -> str:
+        """基于对话与真实学习证据生成一份短资源，不要求先搭建或评估模型。"""
+        if material_type not in LEARNING_RESOURCE_TYPES:
+            raise ValueError(f"不支持的学习资源类型: {material_type}")
+        learning = getattr(state, "learning_context", {}) or {}
+        scenario = (getattr(state, "learner_profile", {}) or {}).get("scenario_learning") or {}
+        resolved_topic = (topic or learning.get("topic") or state.user_intent or "计算机视觉基础").strip()[:200]
+        observed = learning.get("observed_understanding") or "尚无可用于判断理解程度的作答证据。"
+        gap = learning.get("current_gap") or "尚未通过练习确认学生的理解情况。"
+        next_step = learning.get("next_step") or "先解释当前问题，再用一个小问题确认理解。"
+        evidence = json.dumps(scenario.get("evidence", []), ensure_ascii=False)[:1200]
+
+        type_requirements = {
+            "概念讲解": "用一个具体视觉例子解释核心概念；包含“容易混淆的地方”和一个思考问题。",
+            "对照卡": "只制作一张简洁对照卡：用 Markdown 表格比较 2-4 个相关概念；比较维度必须包括输入、输出、适用问题和局限。不要附练习题、自测题、代码或额外任务。如果比较语义分割，必须明确说明输出掩膜与输入图同尺寸、每个像素都有类别；示意中同时标出目标区域与正常区域/背景，不能只涂目标而省略其余像素的归属。",
+            "练习题": "生成 3 道由浅入深的小题；先列题目，最后单独给出答案与简短解析。不要声称答题结果已被系统验证。",
+            "学习小结": "只总结已有对话和证据；分成“已经讨论”“有证据观察到”“仍不确定”“建议下一步”。无证据时必须明确写无证据。",
+        }
+        prompt = f"""你是计算机视觉学习资源编辑。请生成一份“{material_type}”。
+
+【当前主题】{resolved_topic}
+【学生特别关注】{focus.strip()[:300] or '未额外指定'}
+【已观察到】{observed}
+【仍不确定】{gap}
+【建议下一步】{next_step}
+【结构化作答证据】{evidence or '[]'}
+【Architect 资源蓝图】{json.dumps(plan or {}, ensure_ascii=False)}
+【Tutor 教学底稿】
+{teaching_brief[:7000] or '未提供'}
+【Evaluator 修改要求】{json.dumps(revision_instructions or [], ensure_ascii=False)}
+
+【本类型要求】{type_requirements[material_type]}
+
+【内容边界】
+- 面向正在入门的学生，用中文和具体视觉例子，控制在 600-1000 字。
+- 只输出 Markdown，从一级标题开始。
+- 不虚构学生已经掌握、模型已经运行、置信度、坐标、实验指标、论文引用或外部链接。
+- 示例必须明确写成假设情景，不得出现“根据当前评估”“质量校验完成”等未经执行的表述。
+- 不要求学生必须完成训练；可以把画布、代码或实验列为可选深入方式。
+- 内容必须围绕当前主题和卡点，不能套用无关的 SAM、YOLO 或固定学习路径。
+- 必须落实 Architect 蓝图并以 Tutor 底稿为事实基础；若有 Evaluator 修改要求，必须逐条修正。
+"""
+        system_prompt = """你是 Vision-Forge 的计算机视觉学习资源编辑器。
+你的职责是根据学生当前问题和已提供的真实证据，编写一份短小、准确、可继续互动的学习材料。
+严格服从本次用户消息指定的资源类型和 Markdown 格式。不要沿用 HTML 讲义模板，不要输出 HTML 标签。
+不能把提问次数、阅读资源或模型生成内容当作学生掌握证据，也不能声称进行了未发生的模型运行、评估或质量校验。"""
+        return self.call_llm(
+            user_input=prompt,
+            temperature=0.35,
+            system_prompt=system_prompt,
+        ).strip()
 
     # ==================== 主入口：讲义生成（保持向后兼容） ====================
 

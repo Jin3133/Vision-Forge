@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from core.database import get_db
 from core.config import settings
-from core.node_catalog import NODE_CATALOG
+from core.node_catalog import get_catalog_payload
 from services.biz_logic.auth import get_current_admin
 from services.models.user import User
 from services.models.learning_material import LearningMaterial
@@ -23,22 +23,7 @@ BACKEND_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 @router.get("/node-catalog")
 def get_node_catalog(_admin: User = Depends(get_current_admin)):
     """返回算子节点白名单（5大类 × 31算子）"""
-    result = {}
-    for category, nodes in NODE_CATALOG.items():
-        result[category] = {
-            "count": len(nodes),
-            "nodes": [
-                {"name": n["name"], "difficulty": n.get("difficulty", 1),
-                 "params": n.get("params", ""), "paper": n.get("paper", ""),
-                 "desc": n.get("desc", "")}
-                for n in nodes
-            ]
-        }
-    return {
-        "total_categories": len(result),
-        "total_nodes": sum(v["count"] for v in result.values()),
-        "catalog": result
-    }
+    return get_catalog_payload()
 
 
 @router.get("/code-files")

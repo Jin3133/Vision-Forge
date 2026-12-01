@@ -85,6 +85,31 @@ NODE_CATALOG: Dict[str, List[Dict[str, Any]]] = {
     ],
 }
 
+# 第一阶段 MVP：只承诺图像分类闭环。其余节点仍可用于教学编排与评估，
+# 但在编译/训练能力完成前不得被前端标记为“可执行”。
+MVP_TASK_TYPE = "image_classification"
+MVP_NODE_EXECUTION: Dict[str, str] = {
+    "Resize": "supported",
+    "Normalize": "supported",
+    "Random_Flip": "supported",
+    "ResNet50": "supported",
+    "ViT_Base": "supported",
+    "Swin_Transformer": "supported",
+    "EfficientNetV2": "supported",
+    "Classification_Head": "supported",
+    "BitFit": "conditional",
+}
+
+for _items in NODE_CATALOG.values():
+    for _item in _items:
+        _level = MVP_NODE_EXECUTION.get(_item["name"], "teaching_only")
+        _item["capabilities"] = {
+            "teachable": True,
+            "executable": _level in {"supported", "conditional"},
+            "execution_level": _level,
+            "tasks": [MVP_TASK_TYPE] if _level != "teaching_only" else [],
+        }
+
 # 扁平化：name → type，便于快速校验
 NAME_TO_TYPE: Dict[str, str] = {
     item["name"]: node_type
@@ -118,6 +143,32 @@ def get_node_info(name: str) -> Optional[Dict[str, Any]]:
             if item["name"] == name:
                 return item
     return None
+
+
+def get_catalog_payload() -> Dict[str, Any]:
+    """返回供前后端共同消费的版本化节点能力目录。"""
+    catalog = {
+        category: {"count": len(nodes), "nodes": nodes}
+        for category, nodes in NODE_CATALOG.items()
+    }
+    return {
+        "schema_version": "node-catalog.v1",
+        "mvp": {
+            "task_type": MVP_TASK_TYPE,
+            "status": "capability_frozen",
+            "supported_nodes": [
+                name for name, level in MVP_NODE_EXECUTION.items()
+                if level == "supported"
+            ],
+            "conditional_nodes": [
+                name for name, level in MVP_NODE_EXECUTION.items()
+                if level == "conditional"
+            ],
+        },
+        "total_categories": len(catalog),
+        "total_nodes": sum(item["count"] for item in catalog.values()),
+        "catalog": catalog,
+    }
 
 
 def catalog_as_prompt() -> str:

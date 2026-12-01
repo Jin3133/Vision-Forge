@@ -2,8 +2,7 @@
 from sqlalchemy import create_engine
 from fastapi import Depends
 from sqlalchemy.orm import Session
-from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import declarative_base, sessionmaker
 
 # 🚀 【修改点】：去掉了 'app.' 前缀，直接从同级的 core 目录导入
 from core.config import settings

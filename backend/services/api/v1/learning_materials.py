@@ -2,7 +2,10 @@
 学习讲义 CRUD API
 """
 import json
-from fastapi import APIRouter, HTTPException
+import asyncio
+import threading
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from typing import Optional, List
 from datetime import datetime
@@ -11,7 +14,10 @@ from core.database import SessionLocal
 from core.state import state_manager
 from core.logger import logger
 from services.models.learning_material import LearningMaterial
-from agents.generator_agent import GeneratorAgent, RESOURCE_TYPES
+from agents.generator_agent import GeneratorAgent, LEARNING_RESOURCE_TYPES, RESOURCE_TYPES
+from core.resource_generation import run_resource_generation
+from services.biz_logic.auth import get_current_user
+from services.models.user import User
 
 router = APIRouter(prefix="/api/learning-materials", tags=["learning-materials"])
 
@@ -39,6 +45,13 @@ class GenerateBatchRequest(BaseModel):
     material_types: Optional[List[str]] = None  # 不传则生成全部 6 种
 
 
+class GenerateFromLearningRequest(BaseModel):
+    session_id: str
+    material_types: List[str]
+    topic: Optional[str] = None
+    focus: Optional[str] = None
+
+
 class MaterialItem(BaseModel):
     id: int
     session_id: str
@@ -60,13 +73,136 @@ class MaterialDetail(BaseModel):
 
 # ============ API 端点 ============
 
+def _owned_state(session_id: str, current_user: User):
+    state = state_manager.get_existing_state(session_id)
+    if not state or state.conversation_owner != current_user.username:
+        raise HTTPException(status_code=404, detail="当前学习会话不存在")
+    return state
+
+
+def _validate_learning_request(req: GenerateFromLearningRequest, current_user: User):
+    requested = list(dict.fromkeys(req.material_types))
+    if not requested or len(requested) > 3:
+        raise HTTPException(status_code=400, detail="请选择 1-3 种资源")
+    unsupported = [item for item in requested if item not in LEARNING_RESOURCE_TYPES]
+    if unsupported:
+        raise HTTPException(status_code=400, detail=f"暂不支持这些资源类型: {', '.join(unsupported)}")
+
+    state = _owned_state(req.session_id, current_user)
+    has_student_dialogue = any(
+        item.get("role") == "user" and str(item.get("text", "")).strip()
+        for item in state.conversation_messages
+    )
+    has_scenario = bool((state.learner_profile or {}).get("scenario_learning"))
+    if not has_student_dialogue and not has_scenario:
+        raise HTTPException(status_code=400, detail="当前会话还没有学习问题，请先回到智能对话提出问题或进入学习情景")
+    if not state.learning_context:
+        from core.learning_context import refresh_learning_context
+        refresh_learning_context(req.session_id)
+        state = state_manager.get_state(req.session_id)
+    topic = (req.topic or state.learning_context.get("topic") or "计算机视觉学习").strip()
+    return requested, state, topic
+
+
+def _persist_learning_pack(req: GenerateFromLearningRequest, state, topic: str, result: dict) -> dict:
+    generated = []
+    db = SessionLocal()
+    try:
+        for material_type, content in result["materials"].items():
+            if not content:
+                raise RuntimeError(f"{material_type}生成内容为空")
+            title = f"{topic[:40]} · {material_type}"
+            material = LearningMaterial(
+                session_id=req.session_id,
+                title=title,
+                material_type=material_type,
+                content_html=content,
+                sandbox_config_json=json.dumps({
+                    "source": "learning_context",
+                    "learning_context": state.learning_context,
+                    "focus": req.focus or "",
+                    "architect_plan": result.get("plan", {}),
+                    "evaluator_review": result.get("review", {}),
+                    "revision_count": result.get("revision_count", 0),
+                }, ensure_ascii=False),
+                task_type=topic[:50],
+            )
+            db.add(material)
+            db.flush()
+            generated.append({
+                "id": material.id,
+                "title": material.title,
+                "material_type": material.material_type,
+                "content": content,
+            })
+        db.commit()
+        return {
+            "materials": generated,
+            "count": len(generated),
+            "plan": result.get("plan", {}),
+            "review": result.get("review", {}),
+            "revision_count": result.get("revision_count", 0),
+        }
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+@router.post("/generate-from-learning")
+def generate_from_learning(req: GenerateFromLearningRequest, current_user: User = Depends(get_current_user)):
+    """同步兼容接口；实际执行完整四智能体资源流水线。"""
+    requested, state, topic = _validate_learning_request(req, current_user)
+    try:
+        result = run_resource_generation(req.session_id, requested, topic, req.focus or "")
+        data = _persist_learning_pack(req, state, topic, result)
+        return {"status": "success", "data": data}
+    except Exception as exc:
+        logger.error(f"[LearningMaterials] 四智能体资源生成失败: {exc}")
+        raise HTTPException(status_code=502, detail=f"资源生成失败: {str(exc)}")
+
+
+@router.post("/generate-from-learning-stream")
+async def generate_from_learning_stream(req: GenerateFromLearningRequest, current_user: User = Depends(get_current_user)):
+    """SSE 实时返回四个智能体的真实运行阶段与最终资源。"""
+    requested, state, topic = _validate_learning_request(req, current_user)
+
+    async def event_generator():
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue = asyncio.Queue()
+
+        def emit(event: dict):
+            asyncio.run_coroutine_threadsafe(queue.put(event), loop)
+
+        def worker():
+            try:
+                result = run_resource_generation(req.session_id, requested, topic, req.focus or "", on_event=emit)
+                data = _persist_learning_pack(req, state, topic, result)
+                emit({"event": "done", "data": data})
+            except Exception as exc:
+                logger.error(f"[LearningMaterials] 流式资源生成失败: {exc}")
+                emit({"event": "error", "message": str(exc), "agent": "system"})
+
+        threading.Thread(target=worker, daemon=True).start()
+        while True:
+            event = await queue.get()
+            yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+            if event.get("event") in {"done", "error"}:
+                break
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream", headers={
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no",
+    })
+
 @router.post("/generate")
-def generate_material(req: GenerateRequest):
+def generate_material(req: GenerateRequest, current_user: User = Depends(get_current_user)):
     """根据已有 session 的沙盒配置和评估结果，生成学习讲义并存入数据库。"""
     session_id = req.session_id
 
     # 1. 读取会话状态
-    state = state_manager.get_state(session_id)
+    state = _owned_state(session_id, current_user)
     if not state or not state.user_intent:
         raise HTTPException(status_code=404, detail="会话不存在或无有效意图")
 
@@ -142,11 +278,12 @@ def generate_material(req: GenerateRequest):
 
 
 @router.get("")
-def list_materials(session_id: Optional[str] = None, material_type: Optional[str] = None):
+def list_materials(session_id: Optional[str] = None, material_type: Optional[str] = None, current_user: User = Depends(get_current_user)):
     """获取材料列表，可按 session_id 和 material_type 过滤。"""
     db = SessionLocal()
     try:
-        query = db.query(LearningMaterial).order_by(LearningMaterial.created_at.desc())
+        owned_session_ids = [item.session_id for item in state_manager.list_conversations(current_user.username)]
+        query = db.query(LearningMaterial).filter(LearningMaterial.session_id.in_(owned_session_ids)).order_by(LearningMaterial.created_at.desc())
         if session_id:
             query = query.filter(LearningMaterial.session_id == session_id)
         if material_type:
@@ -170,12 +307,12 @@ def list_materials(session_id: Optional[str] = None, material_type: Optional[str
 
 
 @router.post("/generate-batch")
-def generate_materials_batch(req: GenerateBatchRequest):
+def generate_materials_batch(req: GenerateBatchRequest, current_user: User = Depends(get_current_user)):
     """批量生成多种学习材料（讲义/思维导图/练习题/PPT大纲/拓展阅读/实操案例）。"""
     session_id = req.session_id
     material_types = req.material_types or RESOURCE_TYPES
 
-    state = state_manager.get_state(session_id)
+    state = _owned_state(session_id, current_user)
     if not state or not state.user_intent:
         raise HTTPException(status_code=404, detail="会话不存在或无有效意图")
 
@@ -231,13 +368,14 @@ def generate_materials_batch(req: GenerateBatchRequest):
 
 
 @router.get("/{material_id}")
-def get_material(material_id: int):
+def get_material(material_id: int, current_user: User = Depends(get_current_user)):
     """获取单条讲义完整内容。"""
     db = SessionLocal()
     try:
         row = db.query(LearningMaterial).filter(LearningMaterial.id == material_id).first()
         if not row:
             raise HTTPException(status_code=404, detail="讲义不存在")
+        _owned_state(row.session_id, current_user)
 
         return {
             "status": "success",
@@ -256,13 +394,14 @@ def get_material(material_id: int):
 
 
 @router.delete("/{material_id}")
-def delete_material(material_id: int):
+def delete_material(material_id: int, current_user: User = Depends(get_current_user)):
     """删除指定讲义。"""
     db = SessionLocal()
     try:
         row = db.query(LearningMaterial).filter(LearningMaterial.id == material_id).first()
         if not row:
             raise HTTPException(status_code=404, detail="讲义不存在")
+        _owned_state(row.session_id, current_user)
         db.delete(row)
         db.commit()
         return {"status": "success", "message": f"讲义 {material_id} 已删除"}

@@ -9,6 +9,12 @@ openai
 sqlalchemy
 httpx
 python-jose[cryptography]
-passlib[bcrypt]
+bcrypt>=4,<6
 matplotlib
 requests
+torch
+torchvision
+mlflow>=3.7,<4
+datumaro>=1.13,<2
+python-multipart>=0.0.20,<1
+label-studio-sdk>=2.1,<3

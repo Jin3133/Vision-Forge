@@ -1,8 +1,8 @@
-from datetime import datetime, timedelta
-from typing import Generator
+from datetime import datetime, timedelta, timezone
+from typing import Generator, Optional
 
+import bcrypt
 from jose import JWTError, jwt
-from passlib.context import CryptContext
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.orm import Session
@@ -12,32 +12,38 @@ from core.config import settings
 from core.database import SessionLocal
 from services.models.user import User
 
-# ✅ 创建密码加密上下文 (生产环境必须启用)
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
-
 # ✅ 2. 修正 Swagger UI 的自动登录抓取地址
 # 咱们刚才在 main.py 里把用户模块挂载到了 /api/users 下，所以登录接口是这个：
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/users/login")
+optional_oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/users/login", auto_error=False)
 
 
 # ------------------ 密码处理 ------------------
 
 # 使用 bcrypt 哈希密码（已启用）
 def hash_password(password: str) -> str:
-    return pwd_context.hash(password)
+    encoded = password.encode("utf-8")
+    if len(encoded) > 72:
+        raise ValueError("密码 UTF-8 编码后不能超过 72 字节")
+    return bcrypt.hashpw(encoded, bcrypt.gensalt()).decode("utf-8")
 
 def verify_password(plain_password: str, db_password: str) -> bool:
     # 兼容：如果数据库中的密码是明文（旧数据），做明文比对
     if db_password and not db_password.startswith('$2b$'):
         return plain_password == db_password
-    return pwd_context.verify(plain_password, db_password)
+    if not db_password:
+        return False
+    try:
+        return bcrypt.checkpw(plain_password.encode("utf-8"), db_password.encode("utf-8"))
+    except (ValueError, TypeError):
+        return False
 
 
 # ------------------ JWT 令牌生成 ------------------
 
 def create_access_token(data: dict, expires_delta: timedelta = None):
     to_encode = data.copy()
-    expire = datetime.utcnow() + (expires_delta or timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES))
+    expire = datetime.now(timezone.utc) + (expires_delta or timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES))
     to_encode.update({"exp": expire})
     encoded_jwt = jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
     return encoded_jwt
@@ -75,6 +81,18 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
         raise credentials_exception
 
     return user
+
+
+def get_optional_current_user(token: Optional[str] = Depends(optional_oauth2_scheme), db: Session = Depends(get_db)) -> Optional[User]:
+    """内置公开资源允许匿名访问；携带凭据时解析用户私有资源。"""
+    if not token:
+        return None
+    try:
+        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
+        username = payload.get("sub")
+    except JWTError:
+        return None
+    return db.query(User).filter(User.username == username).first() if username else None
 
 
 # ------------------ 角色鉴权封装 ------------------

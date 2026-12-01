@@ -1,3 +1,4 @@
+import json
 from typing import Dict, Any
 from core.state import TaskState
 from core.logger import logger
@@ -34,6 +35,35 @@ class ArchitectAgent(AgentBase):
 - 节点之间用 edges 串联成一条完整的数据流。
 - suggested_backbone 必须与 nodes 中的 BACKBONE 节点 name 一致。"""
         super().__init__(name="Architect", role_prompt=role_prompt)
+
+    def plan_learning_resources(self, state: TaskState, material_types: list[str], topic: str, focus: str) -> Dict[str, Any]:
+        """把当前学习状态转成资源蓝图，不在此阶段编写正文。"""
+        learning = state.learning_context or {}
+        prompt = f"""请为一次计算机视觉学习资源生成任务制定蓝图。
+主题：{topic}
+学生本次关注：{focus or '未额外指定'}
+资源类型：{json.dumps(material_types, ensure_ascii=False)}
+已观察到：{learning.get('observed_understanding', '')}
+仍不确定：{learning.get('current_gap', '')}
+建议下一步：{learning.get('next_step', '')}
+
+只输出 JSON：
+{{
+  "learning_goal": "本次资源解决的一个核心问题",
+  "audience_basis": "只能引用上面的真实信息，不推测能力等级",
+  "key_concepts": ["3-6个必须讲清的概念"],
+  "misconceptions": ["1-3个需要避免的混淆"],
+  "example_scene": "贯穿资源的具体视觉情景",
+  "format_guidance": {{"资源类型": "该类型应承担的作用"}},
+  "evidence_boundary": "哪些结论有证据，哪些仍不能判断"
+}}
+不得设计强制训练路径，不得虚构学生画像、实验或掌握结论。"""
+        system = "你是 Vision-Forge 的 Architect。你只负责分析学习需求和规划资源结构，不编写完整教材，不设计模型架构。"
+        result = self.call_llm(prompt, temperature=0.25, json_mode=True, system_prompt=system)
+        parsed = extract_json_from_llm(result)
+        if not isinstance(parsed, dict):
+            raise RuntimeError("Architect 未返回有效资源蓝图")
+        return parsed
 
     def _sanitize_config(self, sandbox_config: Dict[str, Any]) -> Dict[str, Any]:
         """剔除不在白名单内的节点，避免脏数据流入后续环节。"""
@@ -72,12 +102,17 @@ class ArchitectAgent(AgentBase):
         lower = text.lower()
 
         # 任务类型
-        if any(w in lower for w in ["语义分割", "图像分割", "分割", "semantic segmentation"]):
+        if any(w in lower for w in ["实例分割", "instance segmentation", "每个目标分别", "每一个目标分别"]):
+            facts["task"] = "实例分割"
+        elif any(w in lower for w in [
+            "语义分割", "图像分割", "分割", "semantic segmentation",
+            "精确到边界", "边界轮廓", "每个像素", "像素级", "整片涂色",
+        ]):
             facts["task"] = "语义分割"
+            facts["output_need"] = "精确标出目标区域的边界"
         elif any(w in lower for w in ["目标检测", "检测", "框出来", "圈出来", "object detection"]):
             facts["task"] = "目标检测"
-        elif any(w in lower for w in ["实例分割", "instance segmentation"]):
-            facts["task"] = "实例分割"
+            facts["output_need"] = "用框标出目标的大致位置"
         elif any(w in lower for w in ["图像分类", "分类", "判断好坏", "classification"]):
             facts["task"] = "图像分类"
         elif any(w in lower for w in ["关键点", "keypoint"]):
@@ -123,6 +158,8 @@ class ArchitectAgent(AgentBase):
                 items.append(f"目标对象: {facts['objects']}")
             if facts.get("output"):
                 items.append(f"输出格式: {facts['output']}")
+            if facts.get("output_need"):
+                items.append(f"期望结果: {facts['output_need']}")
             if items:
                 facts_block = "【已确认的事实 — 不可违背】\n" + "\n".join(f"- {i}" for i in items) + "\n"
 
@@ -168,7 +205,10 @@ class ArchitectAgent(AgentBase):
         user_is_expert = track.get("user_is_expert", False)
         stage_instruction = ""
         if current_stage == "task_translation":
-            stage_instruction = f"当前阶段：任务翻译。帮用户把「{user_scenario}」翻译成计算机视觉任务。问 1 个分类 vs 检测的选择题。"
+            stage_instruction = f"""当前阶段：情景澄清。先用一句大白话复述你理解的目标，再只问 1 个真正影响输出形式的问题。
+用户说的是「{user_scenario}」。
+如果用户同时提到“判断有没有”和“指出在哪里”，优先询问他希望位置只是大致框出，还是精确到边界；
+否则询问当前最缺失的输出需求。不要把问题写成考试，不要要求学生先懂专业术语。"""
         elif current_stage == "concept_exploration":
             if user_is_expert:
                 stage_instruction = f"""当前阶段：概念探索（用户懂专业术语，跳过基础解释）。
@@ -177,11 +217,22 @@ class ArchitectAgent(AgentBase):
 【必须】直接问用户的工程约束：数据情况？部署设备？性能要求？引导用户去模型工坊动手。
 不要举桃子等无关例子。"""
             else:
-                stage_instruction = f"""当前阶段：概念探索。
+                latest_answer = history[-1].get("answer", "") if history else ""
+                asks_for_name = any(marker in latest_answer for marker in [
+                    "叫什么", "叫做什么", "是什么", "什么任务", "专业术语", "不知道这在",
+                ])
+                if asks_for_name and confirmed_task:
+                    stage_instruction = f"""当前阶段：把学生的生活语言翻译成计算机视觉概念。
+用户场景是「{user_scenario}」，学生刚才说「{latest_answer}」。
+【必须】第一句话直接回答：这种需求在计算机视觉里通常叫“{confirmed_task}”。
+随后只用这个场景解释它会输出什么；不要转去讲模型怎样学习特征，不要推荐模型。
+最后可以用一个很小的问题确认学生想继续看直观对比还是标注示例，但不要重复询问已经确认的输出需求。"""
+                else:
+                    stage_instruction = f"""当前阶段：概念探索。
 用户场景是「{user_scenario}」。
-【严禁】再问"分类还是检测"、"目标检测还是分割"等任务类型问题！任务翻译阶段已结束！
-【必须】用大白话解释：模型怎么从图片里学到特征？用 {user_scenario} 这个具体场景举例。
-不要推荐具体模型名称。不要举跟 {user_scenario} 无关的例子。"""
+先回答学生当前一句话里真正提出的问题，再补充一小步解释。
+如果学生没有提出明确问题，就用场景说明当前任务会得到什么结果，并询问他下一步更想看直观对比还是标注示例。
+不要重复问已经确认的输出需求，不要推荐具体模型名称，不要举无关例子。"""
         else:
             stage_instruction = f"帮用户理清需求。"
 
@@ -199,14 +250,16 @@ class ArchitectAgent(AgentBase):
 2. 如果「已确认的事实」里写了目标对象（如苹果），你的回答中只能提这个对象。严禁提桃子、香蕉、橘子等无关对象
 3. 如果用户已经用了专业术语（如"语义分割"），严禁向他解释这个术语是什么意思
 4. 绝对不要问"你手上有什么业务场景""你想解决什么问题"——用户已经告诉你了
-5. 只输出 1-2 句话，包含一个引导性问题
+5. 只输出 1-3 句话；先回答学生明确提出的问题，再按需包含一个轻量问题
+6. 第一轮不要罗列分类、检测、分割的定义，不要推荐模型名称，不要直接把学生送进模型工坊
+7. 问题必须围绕学生希望看到的结果，而不是数据量、部署设备或性能指标
 
 【输出】
 JSON: {{"question": "<1-2句>", "insight": "<信息>"}}"""
 
         response_text = self.call_llm(user_input=probe_prompt, temperature=0.5, json_mode=True)
         parsed = extract_json_from_llm(response_text) or {}
-        question = parsed.get("question", "让我帮你梳理一下～你想做的这个任务，更像是哪种情况呢？")
+        question = parsed.get("question", "我先确认一下你希望看到的结果：你只想知道画面里有没有目标，还是还希望标出它所在的位置？")
         insight = parsed.get("insight", "")
 
         # ★ 后处理清洗：LLM 输出了错误的对象 → 代码层面纠正
