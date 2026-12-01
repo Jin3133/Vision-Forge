@@ -26,7 +26,7 @@ class AgentBase(ABC):
             )
 
         logger.info(f"[{self.name}] 正在初始化 LLM 客户端 (base_url={base_url})...")
-        self.llm_client = OpenAI(api_key=api_key, base_url=base_url)
+        self.llm_client = OpenAI(api_key=api_key, base_url=base_url) if api_key else None
         self.model_version = settings.SPARK_MODEL_VERSION
         self.max_retries = settings.LLM_MAX_RETRIES
 
@@ -78,6 +78,9 @@ class AgentBase(ABC):
         json_mode=True 时优先请求服务端返回严格 JSON；若上游不支持该参数则自动回退到普通模式。
         失败会按 settings.LLM_MAX_RETRIES 重试（指数退避）。
         """
+        if self.llm_client is None:
+            raise RuntimeError("OPENAI_API_KEY is required for LLM calls")
+
         messages = [
             {"role": "system", "content": system_prompt or self.role_prompt},
             {"role": "user", "content": user_input},
