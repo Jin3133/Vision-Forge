@@ -1,0 +1,12 @@
+services:
+  label-studio:
+    image: heartexlabs/label-studio:1.23.0
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      LOCAL_FILES_SERVING_ENABLED: "true"
+      LOCAL_FILES_DOCUMENT_ROOT: /label-studio/files
+    volumes:
+      - ./data:/label-studio/data
+      - ../../backend/artifacts/datasets:/label-studio/files:ro
